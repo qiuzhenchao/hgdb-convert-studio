@@ -1,0 +1,9 @@
+[
+  ["oracle", "Oracle NVL with null", "SELECT NVL(NULL,7) FROM dual;", ["7"]],
+  ["oracle", "Oracle MINUS with duplicates and NULL", "SELECT COUNT(*) FROM (SELECT 2 FROM dual UNION ALL SELECT 2 FROM dual UNION ALL SELECT NULL FROM dual MINUS SELECT NULL FROM dual) q;", ["1"]],
+  ["oracle", "Oracle XML serialization", "SELECT XMLELEMENT(\"MixedCase\", '<&').getClobVal() FROM dual;", ["<MixedCase>&lt;&amp;</MixedCase>"]],
+  ["oracle", "Oracle session user", "SELECT SYS_CONTEXT('USERENV','SESSION_USER') FROM dual;", ["highgo"]],
+  ["mysql", "MySQL IFNULL preserves empty string", "SELECT IFNULL('', 'fallback');", [""]],
+  ["mysql", "MySQL LIMIT with offset", "SELECT n FROM (SELECT 3 AS n UNION ALL SELECT 1 UNION ALL SELECT 2) q ORDER BY n LIMIT 1,2;", ["2","3"]],
+  ["mysql", "MySQL LIMIT zero rows", "SELECT 1 LIMIT 1,0;", []]
+]
