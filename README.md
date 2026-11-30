@@ -50,7 +50,7 @@ dsh plugin --profile <profile> add "git+https://github.com/qiuzhenchao/hgdb-conv
 包名 `dsh-hgdb-convert-studio`，预构建安装不需要 `allowBuilds` 构建授权：
 
 ```bash
-dsh plugin --profile <profile> add dsh-hgdb-convert-studio
+dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.0.0
 ```
 
 ### 方式四：插件市场
@@ -168,6 +168,19 @@ hgdb-convert-studio/
 | `drivers/oracle.jar` | Oracle JDBC Driver (ojdbc) | Oracle Free Use Terms and Conditions，以 jar 内随附条款为准 |
 
 本项目的 MIT 许可证只覆盖仓库自身代码，不改变上述组件各自的许可条款。若要再分发或用于商业产品，请自行确认对应驱动的授权是否适用。
+
+## 发布（维护者）
+
+版本号即发布凭据：`package.json` 的 `version` 与 git tag 一一对应（`1.0.0` ↔ `v1.0.0`），不一致时流水线直接失败。
+
+```bash
+npm version patch        # 升版本、提交、打 tag
+git push --follow-tags   # 推送提交与 tag，触发发布
+```
+
+`.github/workflows/publish.yml` 在 `v*.*.*` tag 上按顺序执行：校验 tag 与 `version` 一致 → 跑本地规则回归 → 检查 tarball 体积上限 → `npm publish --provenance`。
+
+前置条件：仓库 Secrets 里配置 `NPM_TOKEN`（npm 的 Automation Token，可在开启 2FA 的账号下免交互发布）。
 
 ## 许可证
 
