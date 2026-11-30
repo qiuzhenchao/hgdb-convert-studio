@@ -17,6 +17,8 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.DSH_HGDB_CONVERT_STUDIO_CI }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -57,15 +59,11 @@ jobs:
           '
 
       - name: NPM_TOKEN must be configured
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "::error::NPM_TOKEN secret is missing. Repository Settings → Secrets and variables → Actions → New repository secret, name it NPM_TOKEN."
+            echo "::error::No publish token. Add a repository secret named NPM_TOKEN (or DSH_HGDB_CONVERT_STUDIO_CI) under Settings → Secrets and variables → Actions."
             exit 1
           fi
 
       - name: Publish
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
