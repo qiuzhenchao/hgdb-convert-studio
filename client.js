@@ -112,6 +112,12 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** @param {unknown} error */
+    function errorMessage(error) {
+      return error && typeof error === 'object' && 'message' in error && typeof error.message === 'string' && error.message
+        ? error.message : String(error)
+    }
+
     function readStoredStateStrict() {
       const raw = window.localStorage.getItem(STORAGE_KEY)
       if (raw === null) return {}
@@ -656,11 +662,13 @@ window.__ModuleLoader__.load({
     }
 
     function idbPut(db, key, value) {
-      return new Promise((resolve, reject) => {
+      /** @type {Promise<void>} */
+      const saved = new Promise((resolve, reject) => {
         const request = db.transaction(CONNECTION_KEY_STORE, 'readwrite').objectStore(CONNECTION_KEY_STORE).put(value, key)
         request.onsuccess = () => resolve()
         request.onerror = () => reject(request.error ?? new Error('IndexedDB write failed'))
       })
+      return saved
     }
 
     function connectionCrypto() {
@@ -700,6 +708,7 @@ window.__ModuleLoader__.load({
 
     async function encryptWithKey(text, key) {
       const webCrypto = connectionCrypto()
+      if (!webCrypto) throw new Error('Web Crypto unavailable')
       const iv = webCrypto.getRandomValues(new Uint8Array(12))
       const cipher = await webCrypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(text))
       return { iv: bytesToBase64(iv), data: bytesToBase64(new Uint8Array(cipher)) }
@@ -707,6 +716,7 @@ window.__ModuleLoader__.load({
 
     async function decryptWithKey(payload, key) {
       const webCrypto = connectionCrypto()
+      if (!webCrypto) throw new Error('Web Crypto unavailable')
       const plain = await webCrypto.subtle.decrypt(
         { name: 'AES-GCM', iv: base64ToBytes(payload.iv) },
         key,
@@ -772,7 +782,7 @@ window.__ModuleLoader__.load({
           window.localStorage.setItem(CONNECTIONS_KEY, JSON.stringify(merged))
           return merged
         })
-        if (result === 'conflict') return result
+        if (!Array.isArray(result)) return 'conflict'
       } catch {
         return false
       }
@@ -994,7 +1004,6 @@ window.__ModuleLoader__.load({
       outDirHint: '默认 converted',
       preview: '提示词预览',
       previewHint: '这是将要发送给智能体的完整请求，可展开检查或复制。',
-      convert: '开始转换',
       copy: '复制提示词',
       sample: '填入示例',
       clear: '清空',
@@ -1185,7 +1194,6 @@ window.__ModuleLoader__.load({
       jobProgress: '{done} / {total} 个对象',
       jobReadCount: '已读取 {count} 个对象',
       jobRestoredHint: '后台仍在进行，完成后会自动刷新',
-      jobReadCount: '{count} objects read',
       convertChecked: '转换',
       convertAll: '转换全部',
       exportChecked: '导出',
@@ -1893,7 +1901,6 @@ window.__ModuleLoader__.load({
       outDirHint: 'Defaults to converted',
       preview: 'Prompt preview',
       previewHint: 'This is the exact request sent to the agent; expand to inspect or copy it.',
-      convert: 'Start conversion',
       copy: 'Copy prompt',
       sample: 'Insert sample',
       clear: 'Clear',
@@ -2079,6 +2086,7 @@ window.__ModuleLoader__.load({
       jobStopRead: 'Stop reading',
       jobStopConvert: 'Stop conversion',
       jobReadStopped: 'Reading stopped',
+      jobReadCount: '{count} objects read',
       jobConvertStopped: 'Conversion stopped',
       jobStopped: 'Execution stopped',
       jobProgress: '{done} / {total} objects',
@@ -2743,6 +2751,7 @@ window.__ModuleLoader__.load({
       '/',
     ].join('\n')
 
+    /** @param {{sql: string, objectType: string, schema: string, compat: boolean, engine: string, drop: boolean, target?: string}} options */
     function buildSinglePrompt({ sql, objectType, schema, compat, engine, drop, target }) {
       if (engine === 'sqlserver') return buildSqlServerPrompt({ sql, schema, drop })
       if (engine === 'mysql') return buildMysqlPrompt({ sql, schema, drop, target })
@@ -2929,6 +2938,7 @@ window.__ModuleLoader__.load({
       return /\bPRAGMA\s+AUTONOMOUS_TRANSACTION\s*;/i.test(code)
     }
 
+    /** @param {string} text @param {ConversionOptions} [options] */
     function onlineConversionResult(text, options = {}) {
       // 与本地转换共用同一套标识符归一与 DROP 规则，避免两条路径分叉
       const marked = onlineSqlResult(text)
@@ -3065,7 +3075,7 @@ window.__ModuleLoader__.load({
           start(prompt)
           if (typeof close === 'function') close()
         } catch (error) {
-          setStatus({ text: t('startFailed') + (error && error.message ? error.message : String(error)), kind: 'error' })
+          setStatus({ text: t('startFailed') + (errorMessage(error)), kind: 'error' })
         }
       }, [valid, prompt, start, close, t])
 
@@ -5635,6 +5645,9 @@ ${disable}`,
       }
     }
 
+    /** @typedef {{engine?: string, target?: string, compat?: boolean, schema?: string, drop?: boolean, cascade?: boolean,
+     *   sourceSql?: string, packageSpec?: string, packageBody?: string, autonomousMessage?: string, packageMessage?: string}} ConversionOptions */
+    /** @param {string} source @param {ConversionOptions} [options] */
     function convertLocally(source, options = {}) {
       const engine = options.engine === 'mysql' || (options.engine === undefined && looksLikeMysql(source))
         ? 'mysql'
@@ -7574,6 +7587,7 @@ ${disable}`,
     }
 
     /** 本地转换入口：MySQL 源走独立规则，不套用 Oracle 兼容模式。 */
+    /** @param {string} source @param {ConversionOptions} [options] */
     function convertMysqlLocally(source, options = {}) {
       // 目标为 HGDB-V9-MySQL 时最小改写；其他目标仍走完整 PG 化改写。
       if (options.target === 'mysql') return convertMysqlMinimal(source)
@@ -10383,6 +10397,7 @@ ${disable}`,
           : prunePlaceholders([...list.map(file => replacements.get(file.id) ?? file), ...additions])
         return { next, fetched, replacements }
       }
+      /** @param {string | undefined} connIdArg @param {{taskId?: string, schema?: string, types?: string[]}} [options] */
       const readSourceObjects = async (connIdArg, options = {}) => {
         const connId = typeof connIdArg === 'string' ? connIdArg : sourceConnId
         const conn = connections.find(item => item.id === connId)
@@ -10636,7 +10651,7 @@ ${disable}`,
           }
         } catch (error) {
           const cancelled = operation.cancelled()
-          const message = cancelled ? '' : describeReadError(error && error.message ? error.message : String(error))
+          const message = cancelled ? '' : describeReadError(errorMessage(error))
           if (taskId !== '') {
             await patchTask(taskId, {
               status: previousStatus,
@@ -11630,7 +11645,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             preview = localConversionOf(targets[0])
             if (preview.unsupported || needsRewrite(preview)) throw new Error(t('warn.needsAgent'))
           } catch (error) {
-            setStatus({ text: error?.message || t('convertFailed'), kind: 'error' })
+            setStatus({ text: error == null ? t('convertFailed') : errorMessage(error), kind: 'error' })
             return
           }
           if (!await confirmManualReplacement(targets[0], preview.text)
@@ -11714,7 +11729,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
               } catch (error) {
                 patches.set(file.id, {
                   status: 'error',
-                  note: error && error.message ? error.message : String(error),
+                  note: errorMessage(error),
                   applied: [],
                   warnings: [],
                   durationMs: Date.now() - startedAt,
@@ -12064,7 +12079,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             const errorLine = output.split('\n').find(line => line.includes('ERROR')) ?? output.split('\n').find(line => line.trim() !== '')
             return { ok: false, error: (errorLine && errorLine.trim()) || (value && value.message) || `HTTP ${response.status}` }
           } catch (error) {
-            return { ok: false, error: error && error.message ? error.message : String(error) }
+            return { ok: false, error: errorMessage(error) }
           }
         }
         let batchNumber = 0
@@ -12223,7 +12238,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             })
           } catch (error) {
             recoveryIncomplete = true
-            const message = error && error.message ? error.message : String(error)
+            const message = errorMessage(error)
             return chunk.map(() => ({ ok: false, error: message, pendingRecovery: true }))
           } finally {
             clearInterval(progressTimer)
@@ -12546,7 +12561,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           return finishOnlineConversion(active, conversion, operation, outcome)
         }).catch((error) => {
           if (operation.cancelled()) return
-          const message = error && error.message ? error.message : String(error)
+          const message = errorMessage(error)
           saveFileConversion(fileId, { expectedSource: conversion.sourceSql, status: 'error', note: message, applied: [], warnings: [], convertedAt: Date.now(), updatedAt: Date.now() })
           setStatus({ text: message, kind: 'error' })
         }).finally(() => {
@@ -12594,7 +12609,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         operation.wait(resume()).catch(error => {
           if (operation.cancelled()) return
-          const message = error && error.message ? error.message : String(error)
+          const message = errorMessage(error)
           saveFileConversion(target.id, { expectedSource: conversion.sourceSql, status: 'error', note: message, applied: [], warnings: [], convertedAt: Date.now(), updatedAt: Date.now() })
         }).finally(() => {
           clearInflight()
@@ -12765,13 +12780,13 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             text: `OK${value.message ? ` ${value.message}` : ''}${t('connTestElapsed', { seconds: elapsed })}`,
           })
         } catch (error) {
-          const aborted = error && (error.name === 'AbortError' || /aborted/i.test(String(error.message)))
+          const aborted = (error && typeof error === 'object' && 'name' in error && error.name === 'AbortError') || /aborted/i.test(errorMessage(error))
           setConnTest({
             busy: false,
             kind: 'error',
             text: aborted
               ? t('connTestFrontTimeout')
-              : (error && error.message ? error.message : String(error)),
+              : (errorMessage(error)),
           })
         } finally {
           clearTimeout(guard)
@@ -13667,7 +13682,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             saveDepsCache(depsCacheRef.current)
             finish({ from: conn.kind, fetched: true, items })
           } catch (error) {
-            finish(sourceIsCurrent() ? { error: error && error.message ? error.message : String(error) } : {})
+            finish(sourceIsCurrent() ? { error: errorMessage(error) } : {})
           }
         })()
         depsRequestsRef.current.set(file.id, request)
@@ -15122,7 +15137,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           } catch (error) {
             return {
               ok: false,
-              message: error && error.message ? error.message : String(error),
+              message: errorMessage(error),
               sessionId,
             }
           } finally {
@@ -15177,7 +15192,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             if (sessionId !== undefined && !signal?.aborted) void archiveQuietly(sessionId)
             return {
               ok: false,
-              message: error && error.message ? error.message : String(error),
+              message: errorMessage(error),
               ...(sessionId === undefined ? {} : { sessionId }),
             }
           }

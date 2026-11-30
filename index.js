@@ -24,15 +24,18 @@ const PLUGIN_VERSION = (() => {
   }
 })()
 
-/** 最近一次连接测试的入参与结果，供 /last-test 排查。 */
+/** @typedef {{jdbcJar?: string, classes?: string, mysqlJar?: string, hgdbOracleJar?: string, oracleJar?: string, hgdbOracleUrlPrefix?: string}} HostConfig */
+/** @typedef {{code: number | null, output: string, timedOut?: boolean}} JavaRunResult */
+/** @type {{at: string, version: string, kind: string, host: string, port: number, database: string, user: string, hasPassword: boolean, result: {ok: boolean, message: string} | null} | null} */
 let lastConnTest = null
 
 /** First existing driver among the configured path and the bundled one. */
+/** @param {string | undefined} configured @param {string | undefined} bundled */
 function resolveJar(configured, bundled) {
   const candidates = [configured, bundled].filter(item => typeof item === 'string' && item !== '')
   for (const candidate of candidates) {
     try {
-      if (existsSync(candidate)) return candidate
+      if (candidate !== undefined && existsSync(candidate)) return candidate
     } catch {
       /* keep looking */
     }
@@ -47,6 +50,7 @@ function resolveJar(configured, bundled) {
  */
 
 /** 真 Oracle 源库驱动：配置 > drivers/oracle.jar。 */
+/** @param {string | undefined} configured */
 function resolveOracleJar(configured) {
   return resolveJar(configured, DEFAULT_ORACLE_JAR)
 }
@@ -63,6 +67,7 @@ const HGDB_ORACLE_JAR_ALIASES = [
  * 瀚高 Oracle 兼容驱动：配置 hgdbOracleJar > drivers/ 下单独的厂商驱动 > 内置瀚高 JDBC。
  * 注意：HGDB-V9-Oracle 不接受 Oracle 官方驱动；内置的 drivers/postgresql.jar 就是瀚高随包的 JDBC。
  */
+/** @param {string | undefined} configured */
 function resolveHgdbOracleJar(configured) {
   const custom = resolveJar(configured, undefined)
   if (custom !== undefined) return custom
@@ -79,6 +84,7 @@ function resolveHgdbOracleJar(configured) {
 }
 
 /** 瀚高驱动的 JDBC URL：默认按 PG 协议拼，可用 hgdbOracleUrlPrefix 覆盖（例如 jdbc:highgo）。 */
+/** @param {HostConfig} config @param {string} host @param {number} port @param {string} database */
 function hgdbOracleUrl(config, host, port, database) {
   const prefix = typeof config.hgdbOracleUrlPrefix === 'string' && config.hgdbOracleUrlPrefix !== ''
     ? config.hgdbOracleUrlPrefix
@@ -90,6 +96,7 @@ function hgdbOracleUrl(config, host, port, database) {
 const HGDB_ORACLE_DRIVERS = ['com.highgo.jdbc.Driver', 'com.highgo.Driver', 'org.postgresql.Driver']
 
 /** 当前 Oracle 驱动文件名，便于在提示里说明用的是哪一个。 */
+/** @param {string | undefined} jarPath */
 export function oracleDriverName(jarPath) {
   if (typeof jarPath !== 'string' || jarPath === '') return ''
   const parts = jarPath.split(/[\\/]/)
@@ -97,11 +104,13 @@ export function oracleDriverName(jarPath) {
 }
 
 /** First existing MySQL driver among the configured path and the bundled one. */
+/** @param {string | undefined} configured */
 function resolveMysqlJar(configured) {
   return resolveJar(configured, DEFAULT_MYSQL_JAR)
 }
 
 /** JDBC URL for a MySQL source; timezone/SSL options match the bundled connector. */
+/** @param {string} host @param {number} port @param {string} database */
 export function mysqlJdbcUrl(host, port, database) {
   return `jdbc:mysql://${host}:${port}/${database}?useSSL=false&allowPublicKeyRetrieval=true`
     + '&serverTimezone=Asia/Shanghai&connectTimeout=10000&socketTimeout=60000&characterEncoding=UTF-8'
@@ -111,8 +120,9 @@ export function mysqlJdbcUrl(host, port, database) {
 export const MYSQL_OBJECT_TYPES = ['TABLE', 'VIEW', 'FUNCTION', 'PROCEDURE', 'TRIGGER', 'EVENT']
 
 /** Read objects (DDL) from one MySQL source database. */
+/** @param {{jar: string, classes: string, host: string, port: number, database: string, user: string, password: string, schema: string, types: string[], limit: number, offset?: number, jobId?: string}} options */
 export async function readMysqlObjects({ jar, classes, host, port, database, user, password, schema, types, limit, offset, jobId = '' }) {
-  const argsFor = (targetSchema) => [
+  const argsFor = (/** @type {string} */ targetSchema) => [
     '--url', mysqlJdbcUrl(host, port, database),
     '--user', user,
     '--password', password,
@@ -139,6 +149,7 @@ export async function readMysqlObjects({ jar, classes, host, port, database, use
 
 export const inject = ['webServer']
 
+/** @param {string} operation @param {string[]} values */
 function protectWindowsCredentials(operation, values) {
   const method = operation === 'protect' ? 'Protect' : 'Unprotect'
   const script = [
@@ -172,7 +183,7 @@ function protectWindowsCredentials(operation, values) {
     const input = operation === 'protect' ? values.map(value => Buffer.from(value, 'utf8').toString('base64')) : values
     child.stdin.end(JSON.stringify(input))
   }).then(results => operation === 'protect' ? results
-    : results.map(value => value === null ? null : Buffer.from(value, 'base64').toString('utf8')))
+    : results.map((/** @type {unknown} */ value) => typeof value === 'string' ? Buffer.from(value, 'base64').toString('utf8') : null))
 }
 
 /** Read one small JSON request body. */
@@ -235,6 +246,7 @@ const cancelledJobs = new Set()
 const jobProgress = new Map()
 
 /** Kill a Java child and its descendants (Windows launcher may hold the real JVM). */
+/** @param {import('node:child_process').ChildProcess} child */
 function killProcessTree(child) {
   if (child === undefined || child === null) return
   if (process.platform === 'win32' && typeof child.pid === 'number') {
@@ -269,7 +281,8 @@ function javaExecutable() {
   }
   if (process.env.ProgramFiles) {
     const javaDir = join(process.env.ProgramFiles, 'Java')
-    const installations = readdirSync(javaDir, { throwIfNoEntry: false }) ?? []
+    let installations
+    try { installations = readdirSync(javaDir) } catch { return binary }
     installations.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
     for (const installation of installations) {
       const candidate = join(javaDir, installation, 'bin', binary)
@@ -282,7 +295,7 @@ function javaExecutable() {
 /**
  * Run one Java class with the bundle's drivers and classes.
  * @param {{jar: string, classes: string, mainClass: string, args: string[], timeoutMs?: number, jobId?: string, onLine?: (line: string) => void}} options
- * @returns {Promise<{code: number | null, output: string}>}
+ * @returns {Promise<JavaRunResult>}
  */
 function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId = '', onLine }) {
   if (cancelledJobs.has(jobId)) {
@@ -290,9 +303,10 @@ function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId 
   }
   return new Promise((resolve) => {
     let settled = false
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer
     let output = ''
-    const finish = (value) => {
+    const finish = (/** @type {JavaRunResult} */ value) => {
       if (settled) return
       settled = true
       if (timer !== undefined) clearTimeout(timer)
@@ -324,7 +338,7 @@ function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId 
       return
     }
     if (jobId !== '') activeChildren.set(jobId, child)
-    const collect = (chunk) => {
+    const collect = (/** @type {Buffer | string} */ chunk) => {
       const text = chunk.toString()
       output += text
       if (jobId === '') return
@@ -343,7 +357,7 @@ function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId 
       collect(chunk)
       if (!onLine) return
       const lines = (partial + stdout.decode(chunk, { stream: true })).split('\n')
-        partial = lines.pop() ?? ''
+      partial = lines.pop() ?? ''
       for (const line of lines) onLine(line)
     })
     child.stderr.on('data', collect)
@@ -357,6 +371,7 @@ function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId 
 }
 
 /** Extract the JSON array printed by a helper class. */
+/** @param {string} output */
 function parseJsonArray(output) {
   const start = output.indexOf('[')
   const end = output.lastIndexOf(']')
@@ -369,11 +384,13 @@ function parseJsonArray(output) {
   }
 }
 
+/** @param {string} output */
 function javaTimings(output) {
   return Object.fromEntries([...output.matchAll(/^TIMING (\w+) (\d+)\s*$/gm)]
     .map(match => [match[1], Number(match[2])]))
 }
 
+/** @param {string} output */
 function readPageInfo(output) {
   const match = /^PAGE (-?\d+)(?: (\d+) ([\w-]+))?\s*$/m.exec(output)
   return match ? {
@@ -384,6 +401,7 @@ function readPageInfo(output) {
 }
 
 /** Extract the JSON array printed by ReadObjects. */
+/** @param {string} output */
 function parseObjects(output) {
   const start = output.indexOf('[')
   const end = output.lastIndexOf(']')
@@ -407,7 +425,9 @@ function parseObjects(output) {
 /** @type {Map<string, ExecutionJournal & {jobId: string}>} */
 const executionProgress = new Map()
 const executionJournalDir = join(tmpdir(), 'hgdb-convert-studio-execution')
+/** @param {unknown} id @returns {id is string} */
 const isExecutionBatchId = id => typeof id === 'string' && id.length <= 150 && /^[\w-]+:\d+$/.test(id)
+/** @param {string} id */
 const executionJournalPath = id => isExecutionBatchId(id)
   ? join(executionJournalDir, id.replace(':', '_') + '.jsonl') : undefined
 
@@ -554,6 +574,7 @@ async function runSqlBatch({ jar, classes, items, url, user, password, schema = 
 }
 
 /** Run one SQL script through the bundled PG runner and clean the temp file afterwards. */
+/** @param {{jar: string, classes: string, sql: string, url: string, user: string, password: string, jobId?: string}} options */
 async function runSqlScript({ jar, classes, sql, url, user, password, jobId = '' }) {
   let dir
   try {
@@ -580,7 +601,7 @@ async function runSqlScript({ jar, classes, sql, url, user, password, jobId = ''
  * @param {{effect: (register: () => unknown, description: string) => void, webServer: {
  *   register: (route: {kind: 'exact', path: string, handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>}) => unknown
  * }}} ctx
- * @param {{jdbcJar?: string, classes?: string, mysqlJar?: string, hgdbOracleJar?: string, oracleJar?: string}} [config]
+ * @param {HostConfig} [config]
  */
 export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.webServer.register({
@@ -601,7 +622,7 @@ export function apply(ctx, config = {}) {
       }
       try {
         if (!['protect', 'unprotect'].includes(body.operation) || !Array.isArray(body.values)
-          || body.values.length > 1000 || body.values.some(value => typeof value !== 'string' || value.length > 16000)) {
+          || body.values.length > 1000 || body.values.some((/** @type {unknown} */ value) => typeof value !== 'string' || value.length > 16000)) {
           reply(res, 400, { ok: false })
           return
         }
@@ -643,6 +664,7 @@ export function apply(ctx, config = {}) {
       }
 
       // 统一把版本号带进响应，前端据此判断是否连到旧 Host
+      /** @param {import('node:http').ServerResponse} response @param {{ok: boolean, message?: string, output?: string}} payload */
       const replyTest = (response, payload) => {
         if (lastConnTest !== null) lastConnTest.result = { ok: payload.ok, message: String(payload.message ?? '').slice(0, 300) }
         reply(response, 200, { ...payload, version: PLUGIN_VERSION })
@@ -723,7 +745,7 @@ export function apply(ctx, config = {}) {
           return
         }
         const serviceUrl = `jdbc:oracle:thin:@//${host}:${port}/${database}`
-        const testUrl = (url) => runConnTest({ jar: oracleJar, classes, url, user, password })
+        const testUrl = (/** @type {string} */ url) => runConnTest({ jar: oracleJar, classes, url, user, password })
         let result = await testUrl(serviceUrl)
         if (!result.ok) {
           // 与获取对象一致，先试服务名，再试 SID。
@@ -807,7 +829,7 @@ export function apply(ctx, config = {}) {
           return
         }
         const types = Array.isArray(body.types)
-          ? body.types.filter(item => typeof item === 'string' && MYSQL_OBJECT_TYPES.includes(item))
+          ? body.types.filter((/** @type {unknown} */ item) => typeof item === 'string' && MYSQL_OBJECT_TYPES.includes(item))
           : []
         const result = await readMysqlObjects({
           jar: mysqlJar,
@@ -833,9 +855,9 @@ export function apply(ctx, config = {}) {
       }
       const ALLOWED_TYPES = ['TABLE', 'VIEW', 'MATERIALIZED VIEW', 'FUNCTION', 'PROCEDURE', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER', 'TYPE', 'SEQUENCE', 'SYNONYM', 'JOB']
       const types = Array.isArray(body.types)
-        ? body.types.filter(item => typeof item === 'string' && ALLOWED_TYPES.includes(item))
+        ? body.types.filter((/** @type {unknown} */ item) => typeof item === 'string' && ALLOWED_TYPES.includes(item))
         : []
-      const argsFor = (url) => ['--url', url, '--user', user, '--password', password, '--limit', String(limit), ...(offset === undefined ? [] : ['--offset', String(offset)]), ...(schema === '' ? [] : ['--schema', schema]), ...(types.length === 0 ? [] : ['--types', types.join(',')])]
+      const argsFor = (/** @type {string} */ url) => ['--url', url, '--user', user, '--password', password, '--limit', String(limit), ...(offset === undefined ? [] : ['--offset', String(offset)]), ...(schema === '' ? [] : ['--schema', schema]), ...(types.length === 0 ? [] : ['--types', types.join(',')])]
       const serviceUrl = `jdbc:oracle:thin:@//${host}:${port}/${typeof body.database === 'string' ? body.database.trim() : ''}`
       let run = await runJavaClass({ jar: oracleJar, classes, mainClass: 'ReadObjects', args: argsFor(serviceUrl), timeoutMs: 90000, jobId: readJobId })
       let objects = run.code === 0 ? parseObjects(run.output) : undefined
@@ -1118,7 +1140,7 @@ export function apply(ctx, config = {}) {
       const schema = typeof body.schema === 'string' ? body.schema.trim() : ''
       const name = typeof body.name === 'string' ? body.name : ''
       const names = Array.isArray(body.names)
-        ? body.names.filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 300)
+        ? body.names.filter((/** @type {unknown} */ item) => typeof item === 'string' && item.trim() !== '').slice(0, 300)
         : []
       const ddlOf = typeof body.ddlOf === 'string' ? body.ddlOf : ''
       const ddlType = typeof body.type === 'string' ? body.type.trim() : ''
@@ -1133,7 +1155,7 @@ export function apply(ctx, config = {}) {
       // MySQL 的 schema 就是库名：任务里的 schema 可能是 Oracle 风格的名字，
       // 直接拼进 information_schema 查询会查不到任何依赖，所以这里以库名为准。
       const scope = kind === 'mysql' ? database : schema
-      const argsFor = (url) => {
+      const argsFor = (/** @type {string} */ url) => {
         const value = ['--url', url, '--user', user, '--password', password]
         if (names.length > 0) {
           for (const objectName of names) value.push('--object-name', objectName)
@@ -1144,7 +1166,7 @@ export function apply(ctx, config = {}) {
         if (scope !== '') value.push('--schema', scope)
         return value
       }
-      const runDeps = (url, jar) => runJavaClass({
+      const runDeps = (/** @type {string} */ url, /** @type {string} */ jar) => runJavaClass({
         jar,
         classes,
         mainClass: 'ReadDependencies',
@@ -1204,11 +1226,13 @@ export function apply(ctx, config = {}) {
               object: item.object,
               truncated: item.truncated === true,
               incompleteCatalogs: Array.isArray(item.incompleteCatalogs)
-                ? item.incompleteCatalogs.filter(catalog => typeof catalog === 'string')
+                ? item.incompleteCatalogs.filter((/** @type {unknown} */ catalog) => typeof catalog === 'string')
                 : [],
               deps: Array.isArray(item.deps)
-                ? item.deps.filter(dep => dep !== null && typeof dep === 'object' && typeof dep.name === 'string')
-                  .map(dep => ({ name: dep.name, type: typeof dep.type === 'string' ? dep.type : '' }))
+                ? item.deps.flatMap((/** @type {unknown} */ dep) => {
+                  if (!dep || typeof dep !== 'object' || !('name' in dep) || typeof dep.name !== 'string') return []
+                  return [{ name: dep.name, type: 'type' in dep && typeof dep.type === 'string' ? dep.type : '' }]
+                })
                 : [],
             })),
         })
@@ -1233,9 +1257,10 @@ export function apply(ctx, config = {}) {
     kind: 'exact',
     path: '/api/hgdb-convert-studio/job-progress',
     handler: async (req, res) => {
-      const jobId = new URL(req.url, 'http://127.0.0.1').searchParams.get('jobId') ?? ''
+      const query = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+      const jobId = query.get('jobId') ?? ''
       const value = jobId === '' ? undefined : jobProgress.get(jobId)
-      const batchId = new URL(req.url, 'http://127.0.0.1').searchParams.get('batchId') ?? ''
+      const batchId = query.get('batchId') ?? ''
       if (batchId) {
         if (!jobId || !isExecutionBatchId(batchId) || !batchId.startsWith(jobId + ':')) {
           reply(res, 400, { ok: false, message: '批次 ID 与作业 ID 不匹配' })
