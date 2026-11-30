@@ -1,5 +1,13 @@
 # 本地转换与实库测试
 
+## JavaScript 类型检查
+
+在插件目录安装开发依赖后，运行 `npm run check:js` 检查插件入口、共享契约和 JavaScript 测试。已有本机 TypeScript 时，也可将 `TYPESCRIPT_PATH` 指向其 `lib/typescript.js`，无需联网安装。
+
+使用 `npm run check:js -- --details` 查看文件和行号。清理历史诊断期间，可以用 `npm run check:js -- --report` 查看汇总，便于和后续检查结果比较。
+
+离线检查如需复用本机的 Node 类型声明，可将 `TYPESCRIPT_TYPE_ROOTS` 指向包含 `node` 子目录的 `@types` 目录。
+
 ## 发布冒烟测试
 
 将获准测试的 HGDB PG 连接设置到 `HGS_TEST_HOST`、`HGS_TEST_PORT`、`HGS_TEST_DATABASE`、`HGS_TEST_USER` 和 `DSH_RULE_TEST_PASSWORD`，然后运行 `node tests/hgdb-release-smoke.mjs`。测试使用随机 schema 验证人工修订保护、备份校验、实际 DDL、部署校验和宿主重载后的中断恢复，并在结束时核查隔离 schema 已清理。

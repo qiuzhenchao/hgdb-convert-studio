@@ -112,26 +112,47 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function readStoredState() {
-      try {
-        if (typeof window === 'undefined' || !window.localStorage) return {}
-        const raw = window.localStorage.getItem(STORAGE_KEY)
-        if (typeof raw !== 'string' || raw === '') return {}
-        const parsed = JSON.parse(raw)
-        return parsed !== null && typeof parsed === 'object' ? parsed : {}
-      } catch {
-        return {}
+    function readStoredStateStrict() {
+      const raw = window.localStorage.getItem(STORAGE_KEY)
+      if (raw === null) return {}
+      const parsed = JSON.parse(raw)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+        || (parsed.files !== undefined && !Array.isArray(parsed.files))) {
+        throw new Error('Invalid workbench state')
       }
+      return parsed
+    }
+    function readStoredState() {
+      try { return readStoredStateStrict() }
+      catch { return {} }
     }
 
     const taskBackupFormat = 'hgdb-convert-studio.task'
+    function restoreTaskMetrics(metric) {
+      if (!metric || ![metric.at, metric.objects, metric.totalMs].every(value => Number.isFinite(value) && value >= 0)) return undefined
+      const { at, objects, totalMs, batches, retries } = metric
+      const timings = Object.fromEntries(Object.entries(metric.timings ?? {})
+        .filter(([, value]) => Number.isFinite(value) && value >= 0))
+      return {
+        at, objects, totalMs, timings,
+        ...(Number.isInteger(batches) && batches >= 0 && Number.isInteger(retries) && retries >= 0 ? { batches, retries } : {}),
+      }
+    }
+    function backupConversionRoute(route) {
+      if (!route || !['oracle', 'mysql', 'sqlserver'].includes(route.engine)
+        || !COMPAT_MODES.includes(route.target) || typeof route.schema !== 'string') return undefined
+      return { engine: route.engine, target: route.target, schema: route.schema }
+    }
     function makeTaskBackup(task, files) {
       const { name, schema, compat, compatMode, sqlDialect, lastReadMetrics, lastExecMetrics } = task
       return {
         format: taskBackupFormat, version: 1, task: { name, schema, compat, compatMode, sqlDialect, lastReadMetrics, lastExecMetrics },
-        files: files.filter(file => file.taskId === task.id && !file.autoBlank).map(file => {
+        files: files.filter(file => file.taskId === task.id && !isPlaceholderFile(file)).map(file => {
           const { name, objType, sql, result, status, note, warnings, applied, convertedAt, execStatus, execAt, execNote } = file
           return { name, objType, sql, result, status, note, warnings, applied, convertedAt, execStatus, execAt, execNote,
+            aiConverted: typeof file.aiConverted === 'boolean' ? file.aiConverted : undefined,
+            conversionRoute: backupConversionRoute(file.conversionRoute),
+            sourceObjectUnconfirmed: file.sourceObjectUnconfirmed === true ? true : undefined,
             manualResult: file.manualResult === true ? true : undefined,
             manualBaseSql: file.manualResult === true ? file.manualBaseSql : undefined, backupExecution: file.backupExecution }
         }),
@@ -148,10 +169,12 @@ window.__ModuleLoader__.load({
       }
       return data
     }
-    async function taskBackupDigest(data) {
-      const payload = JSON.stringify([data.format, data.version, data.task, data.files])
+    async function sha256Text(payload) {
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload))
       return Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('')
+    }
+    function taskBackupDigest(data) {
+      return sha256Text(JSON.stringify([data.format, data.version, data.task, data.files]))
     }
     async function sealTaskBackup(data) {
       const current = { ...data, version: 2 }
@@ -184,10 +207,21 @@ window.__ModuleLoader__.load({
       return files
     }
 
+    /**
+     * @template T
+     * @param {string} key
+     * @param {() => T} update
+     * @returns {Promise<T>}
+     */
+    async function withStorageLock(key, update) {
+      const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
+      return locks ? locks.request('hgdb-convert-studio:' + key, update) : update()
+    }
+
     function writeStoredState(patch) {
       try {
         if (typeof window === 'undefined' || !window.localStorage) return false
-        const next = { ...readStoredState(), ...patch }
+        const next = { ...readStoredStateStrict(), ...patch }
         const raw = JSON.stringify(next)
         window.localStorage.setItem(STORAGE_KEY, raw)
         return raw
@@ -259,14 +293,70 @@ window.__ModuleLoader__.load({
       }
       return { put, remove: [...before.keys()] }
     }
-    function writeFileDatabase(db, { put, remove }) {
+    /** @typedef {{historyTaskId?: string, checkpointTaskId?: string | null}} FileCleanup */
+    /**
+     * @template {{id: string}} File
+     * @param {IDBDatabase} db
+     * @param {{put: File[], remove: string[]}} changes
+     * @param {ReadonlyMap<string, File | undefined>} [expected]
+     * @param {FileCleanup} [cleanup]
+     * @returns {Promise<void>}
+     */
+    function writeFileDatabase(db, { put, remove }, expected, cleanup) {
       return new Promise((resolve, reject) => {
-        const transaction = db.transaction('files', 'readwrite')
+        const stores = ['files']
+        if (cleanup?.historyTaskId) stores.push('executionRuns')
+        if (cleanup?.checkpointTaskId !== undefined) stores.push('readPages')
+        const transaction = db.transaction(stores, 'readwrite')
         const store = transaction.objectStore('files')
-        transaction.oncomplete = resolve
-        transaction.onabort = () => reject(transaction.error)
-        for (const file of put) store.put(file)
-        for (const id of remove) store.delete(id)
+        /** @type {Error | undefined} */
+        let conflict
+        transaction.oncomplete = () => resolve()
+        transaction.onabort = () => reject(conflict ?? transaction.error)
+        const apply = () => {
+          for (const file of put) store.put(file)
+          for (const id of remove) store.delete(id)
+          if (cleanup?.historyTaskId) {
+            const request = transaction.objectStore('executionRuns').index('taskId').openCursor(cleanup.historyTaskId)
+            request.onsuccess = () => {
+              const cursor = request.result
+              if (!cursor) return
+              cursor.delete()
+              cursor.continue()
+            }
+          }
+          if (cleanup?.checkpointTaskId !== undefined) {
+            const checkpoints = transaction.objectStore('readPages')
+            if (cleanup.checkpointTaskId === null) checkpoints.clear()
+            else {
+              const request = checkpoints.openCursor()
+              request.onsuccess = () => {
+                const cursor = request.result
+                if (!cursor) return
+                if (checkpointTaskId(cursor.value.scope) === cleanup.checkpointTaskId) cursor.delete()
+                cursor.continue()
+              }
+            }
+          }
+        }
+        if (!expected?.size) {
+          apply()
+          return
+        }
+        let unchecked = expected.size
+        for (const [id, previous] of expected) {
+          const request = store.get(id)
+          request.onsuccess = () => {
+            if (conflict) return
+            if (JSON.stringify(request.result) !== JSON.stringify(previous)) {
+              conflict = new Error('SQL file changed in storage')
+              conflict.name = 'FileWriteConflict'
+              transaction.abort()
+              return
+            }
+            if (--unchecked === 0) apply()
+          }
+        }
       })
     }
     function readCheckpointPages(db, scope) {
@@ -308,7 +398,7 @@ window.__ModuleLoader__.load({
           if (!row) return
           const taskId = checkpointTaskId(row.value.scope)
           if (removeTaskId !== undefined) {
-            if (taskId === removeTaskId) row.delete()
+            if (removeTaskId === null || taskId === removeTaskId) row.delete()
           } else if (typeof taskId === 'string') {
             const current = totals.get(taskId) ?? { bytes: 0, count: 0 }
             current.bytes += encoder.encode(JSON.stringify(row.value)).length
@@ -335,11 +425,12 @@ window.__ModuleLoader__.load({
       writeStoredState({ pendingSessions: pendingSessions().filter(id => id !== sessionId) })
     }
 
-    function markInflight(sessionId, fileId) {
-      writeStoredState({
+    function markInflight(sessionId, fileId, conversion) {
+      return writeStoredState({
         inflight: {
           sessionId,
           ...(typeof fileId === 'string' ? { fileId } : {}),
+          conversion,
           at: Date.now(),
         },
       })
@@ -358,6 +449,7 @@ window.__ModuleLoader__.load({
       return {
         sessionId: value.sessionId,
         fileId: typeof value.fileId === 'string' ? value.fileId : undefined,
+        conversion: value.conversion,
       }
     }
 
@@ -383,51 +475,92 @@ window.__ModuleLoader__.load({
     }
     const PAGE_SESSION = readPageSession()
 
-    /** 终止标记（跨标签页/实例共享）：执行循环每次迭代都会检查。 */
-    function readJobCancelStamp() {
+    /** @param {JobState} job */
+    const jobCancelKey = job => JOB_CANCEL_KEY + ':' + JSON.stringify([job.sessionId, job.startedAt, job.kind, job.jobId ?? ''])
+    /** @param {JobState} job */
+    function jobCancelRequested(job) {
       try {
-        if (typeof window === 'undefined' || !window.localStorage) return 0
-        return Number(window.localStorage.getItem(JOB_CANCEL_KEY) ?? 0) || 0
+        return window.localStorage.getItem(jobCancelKey(job)) === '1'
       } catch {
-        return 0
+        return false
       }
     }
 
-    function requestJobCancel() {
+    /** @param {JobState} job */
+    function requestJobCancel(job) {
       try {
         if (typeof window === 'undefined' || !window.localStorage) return
-        window.localStorage.setItem(JOB_CANCEL_KEY, String(Date.now()))
+        window.localStorage.setItem(jobCancelKey(job), '1')
       } catch {
         /* best effort */
       }
     }
     const JOB_STALE_MS = { read: 5 * 60 * 1000, convert: 2 * 60 * 1000, execute: 2 * 60 * 1000 }
-    const JOB_KINDS = ['read', 'convert', 'execute']
+    /** @typedef {import('./contracts.js').JobState} JobState */
+    /** @typedef {import('./contracts.js').ExecutionRecovery} ExecutionRecovery */
+    /** @typedef {import('./contracts.js').RecoveredExecution} RecoveredExecution */
+    const JOB_KINDS = /** @type {const} */ (['read', 'convert', 'execute'])
     const EXEC_RECOVERY_PREFIX = JOB_KEY + ':execution:'
     const executionDestination = (conn, schema) => conn ? JSON.stringify([
       conn.id, conn.kind, conn.host, Number(conn.port), conn.database, conn.user,
       conn.schema ?? '', String(schema ?? '').trim(),
     ]) : ''
+    /** @param {import('./contracts.js').RecoverableFile} file */
     const executionRevision = file => {
       let hash = 0
       const sql = String(file.result ?? '')
       for (let i = 0; i < sql.length; i++) hash = (Math.imul(hash, 31) + sql.charCodeAt(i)) | 0
       return [file.convertedAt ?? 0, sql.length, hash].join(':')
     }
+    /**
+     * @param {import('./contracts.js').RecoverableFile} file
+     * @param {ExecutionRecovery} record
+     * @param {RecoveredExecution | undefined} recovered
+     */
     const canRecoverExecution = (file, record, recovered) => recovered !== undefined
       && file.taskId === record.taskId
       && executionRevision(file) === record.revisions[file.id]
       && (file.execAttemptAt ?? 0) <= record.at
       && (file.execAt ?? 0) <= (recovered.execAt ?? record.at)
 
+    /** @param {string} jobId @param {ExecutionRecovery | null} record */
     function writeExecutionRecovery(jobId, record) {
       try {
         const key = EXEC_RECOVERY_PREFIX + jobId
         if (record === null) window.localStorage.removeItem(key)
         else window.localStorage.setItem(key, JSON.stringify(record))
-      } catch { /* Live execution can continue without local recovery. */ }
+        return true
+      } catch {
+        return false
+      }
     }
 
+    /**
+     * @param {unknown} value
+     * @param {import('./contracts.js').RecoveryBatch} batch
+     * @returns {value is import('./contracts.js').BatchProgress}
+     */
+    function isRecoveryBatchProgress(value, batch) {
+      if (!value || typeof value !== 'object') return false
+      const progress = /** @type {Record<string, unknown>} */ (value)
+      const ids = new Set([...Object.keys(batch.drops ?? {}), ...Object.keys(batch.lineOffsets ?? {})])
+      if (typeof progress.running !== 'boolean' || !Array.isArray(progress.started) || !Array.isArray(progress.results)
+        || (progress.journalIncomplete !== undefined && typeof progress.journalIncomplete !== 'boolean')
+        || (progress.journalWriteFailed !== undefined && typeof progress.journalWriteFailed !== 'boolean')) return false
+      const resultIds = new Set()
+      return progress.started.every(id => typeof id === 'string' && ids.has(id))
+        && progress.results.every(result => {
+          if (!result || typeof result.id !== 'string' || !ids.has(result.id) || resultIds.has(result.id)
+            || typeof result.ok !== 'boolean' || typeof result.error !== 'string'
+            || !Number.isSafeInteger(result.statements) || result.statements < 0
+            || (result.at !== undefined && (!Number.isSafeInteger(result.at) || result.at < 0))
+            || (result.line !== undefined && (!Number.isSafeInteger(result.line) || result.line < 1))) return false
+          resultIds.add(result.id)
+          return true
+        })
+    }
+
+    /** @returns {JobState | null} */
     function readJobState() {
       try {
         if (typeof window === 'undefined' || !window.localStorage) return null
@@ -436,13 +569,13 @@ window.__ModuleLoader__.load({
         const value = JSON.parse(raw)
         if (value === null || typeof value !== 'object') return null
         if (!JOB_KINDS.includes(value.kind)) return null
-        if (typeof value.startedAt !== 'number') return null
+        if (!Number.isSafeInteger(value.startedAt) || value.startedAt < 0) return null
         return {
           kind: value.kind,
           startedAt: value.startedAt,
-          heartbeat: typeof value.heartbeat === 'number' ? value.heartbeat : value.startedAt,
-          done: typeof value.done === 'number' ? value.done : 0,
-          total: typeof value.total === 'number' ? value.total : 0,
+          heartbeat: Number.isSafeInteger(value.heartbeat) && value.heartbeat >= value.startedAt ? value.heartbeat : value.startedAt,
+          done: Number.isSafeInteger(value.done) && value.done >= 0 ? value.done : 0,
+          total: Number.isSafeInteger(value.total) && value.total >= 0 ? value.total : 0,
           taskId: typeof value.taskId === 'string' ? value.taskId : '',
           label: typeof value.label === 'string' ? value.label : '',
           jobId: typeof value.jobId === 'string' ? value.jobId : '',
@@ -454,36 +587,42 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function writeJobState(job) {
-      try {
+    /** @param {JobState | null | undefined} job @param {JobState | null} [expected] */
+    function writeJobState(job, expected) {
+      return withStorageLock(JOB_KEY, () => {
         if (typeof window === 'undefined' || !window.localStorage) return
-        if (job === null || job === undefined) window.localStorage.removeItem(JOB_KEY)
-        else window.localStorage.setItem(JOB_KEY, JSON.stringify(job))
-      } catch {
-        /* best effort */
-      }
+        if (expected) {
+          if (expected.sessionId !== PAGE_SESSION) return
+          const stored = readJobState()
+          if (!stored || jobCancelKey(stored) !== jobCancelKey(expected)) return
+        }
+        if (job != null) window.localStorage.setItem(JOB_KEY, JSON.stringify(job))
+        else if (expected) window.localStorage.removeItem(JOB_KEY)
+      }).catch(() => { /* Best effort. */ })
     }
 
+    /** @param {JobState | null} job */
     function jobIsStale(job) {
       if (job === null) return true
       const limit = JOB_STALE_MS[job.kind] ?? 2 * 60 * 1000
-      return Date.now() - (job.heartbeat ?? job.startedAt) > limit
+      const age = Date.now() - (job.heartbeat ?? job.startedAt)
+      return age > limit || age < -limit
     }
 
     const CONNECTIONS_KEY = 'hgdb-convert-studio.connections.v1'
 
-    function loadConnections() {
-      try {
-        if (typeof window === 'undefined' || !window.localStorage) return []
-        const raw = window.localStorage.getItem(CONNECTIONS_KEY)
-        if (typeof raw !== 'string' || raw === '') return []
-        const parsed = JSON.parse(raw)
-        if (!Array.isArray(parsed)) return []
-        return parsed.filter(item => item !== null && typeof item === 'object'
-          && typeof item.id === 'string' && typeof item.name === 'string')
-      } catch {
-        return []
+    function readConnections() {
+      const raw = window.localStorage.getItem(CONNECTIONS_KEY)
+      if (raw === null) return []
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed) || parsed.some(item => !item || typeof item.id !== 'string' || typeof item.name !== 'string')) {
+        throw new Error('Invalid connection records')
       }
+      return parsed
+    }
+    function loadConnections() {
+      try { return readConnections() }
+      catch { return [] }
     }
 
     // Windows 优先保存 DPAPI 密文，其余环境使用 IndexedDB 中的不可导出 AES-GCM 密钥。
@@ -589,13 +728,19 @@ window.__ModuleLoader__.load({
     }
 
     /** 持久化连接：密码加密后再写入 localStorage；失败返回 false，绝不回退明文。 */
-    async function persistConnections(list) {
+    const connectionStorageRecords = new WeakMap()
+    async function persistConnections(list, previous) {
       if (typeof window === 'undefined' || !window.localStorage) return false
-      const passwords = list.filter(item => typeof item.password === 'string' && item.password !== '')
+      const before = new Map(previous.map(item => [item.id, item]))
+      const proposed = new Map(list.map(item => [item.id, item]))
+      const changedIds = [...new Set([...before.keys(), ...proposed.keys()])]
+        .filter(id => before.get(id) !== proposed.get(id))
+      const changed = list.filter(item => before.get(item.id) !== item)
+      const passwords = changed.filter(item => typeof item.password === 'string' && item.password !== '')
       const protectedPasswords = await windowsConnectionSecrets('protect', passwords.map(item => item.password))
       let index = 0
       const stored = []
-      for (const item of list) {
+      for (const item of changed) {
         const { password, passwordUnreadable, passwordSaved, passwordEnc, passwordProtected, ...meta } = item
         if (typeof password === 'string' && password !== '') {
           const protectedValue = protectedPasswords?.[index++]
@@ -611,16 +756,41 @@ window.__ModuleLoader__.load({
           stored.push(meta)
         }
       }
+      let result
       try {
-        window.localStorage.setItem(CONNECTIONS_KEY, JSON.stringify(stored))
-        return true
+        result = await withStorageLock(CONNECTIONS_KEY, () => {
+          const current = new Map(readConnections().map(item => [item.id, item]))
+          for (const id of changedIds) {
+            const base = before.get(id)
+            const expected = base === undefined ? undefined : connectionStorageRecords.get(base)
+            if ((base && !expected) || JSON.stringify(current.get(id)) !== JSON.stringify(expected)) return 'conflict'
+          }
+          for (const id of changedIds) current.delete(id)
+          for (const item of stored) current.set(item.id, item)
+          const merged = [...new Set([...proposed.keys(), ...current.keys()])]
+            .filter(id => current.has(id)).map(id => current.get(id))
+          window.localStorage.setItem(CONNECTIONS_KEY, JSON.stringify(merged))
+          return merged
+        })
+        if (result === 'conflict') return result
       } catch {
         return false
       }
+      const changedById = new Map(stored.map(item => [item.id, item]))
+      const external = result.filter(item => {
+        const local = proposed.get(item.id)
+        return !local || JSON.stringify(item) !== JSON.stringify(changedById.get(item.id) ?? connectionStorageRecords.get(local))
+      })
+      const hydrated = new Map((await hydrateConnections(external, false)).map(item => [item.id, item]))
+      return result.map(item => {
+        const local = hydrated.get(item.id) ?? proposed.get(item.id)
+        connectionStorageRecords.set(local, item)
+        return local
+      })
     }
 
     /** 读出连接并在内存里解密；旧版本的明文密码顺手加密迁移。 */
-    async function hydrateConnections(raw) {
+    async function hydrateConnections(raw, migratePasswords = true) {
       if (raw.length === 0) return raw
       const native = raw.filter(item => typeof item.passwordProtected === 'string')
       const protectedPasswords = await windowsConnectionSecrets('unprotect', native.map(item => item.passwordProtected))
@@ -652,11 +822,23 @@ window.__ModuleLoader__.load({
           next.push({ ...meta, password: '', passwordSaved: false })
         }
       }
-      if (migrate) await persistConnections(next)
+      next.forEach((item, index) => connectionStorageRecords.set(item, raw[index]))
+      if (migrate && migratePasswords) {
+        const migrated = await persistConnections(next.map(item => ({ ...item })), next).catch(() => false)
+        if (Array.isArray(migrated)) return migrated
+      }
       return next
     }
 
-    const DEPS_KEY = 'hgdb-convert-studio.deps.v1'
+    const DEPS_KEY = 'hgdb-convert-studio.deps.v6'
+    const dependencySourceName = file => file.sourceObjectName ?? String(file.name ?? '').replace(/\.sql$/i, '').trim()
+    const dependencySchema = (conn, schema) => conn.kind === 'mysql'
+      ? conn.database || ''
+      : (schema ?? '').trim() || conn.schema || ''
+    const dependencySource = (file, conn, schema) => JSON.stringify([
+      file.taskId, file.sourceId, file.sourceReadKey, file.objType, dependencySourceName(file),
+      executionDestination(conn, dependencySchema(conn, schema)),
+    ])
 
     /** 读取已缓存的依赖结果（按文件 id）。只保存轻量字段，DDL 不落盘。 */
     function loadDepsCache() {
@@ -668,8 +850,9 @@ window.__ModuleLoader__.load({
         if (parsed === null || typeof parsed !== 'object') return new Map()
         const map = new Map()
         for (const [fileId, value] of Object.entries(parsed).reverse()) {
-          if (value === null || typeof value !== 'object' || !Array.isArray(value.items)) continue
+          if (value === null || typeof value !== 'object' || typeof value.source !== 'string' || !Array.isArray(value.items)) continue
           map.set(fileId, {
+            source: value.source,
             from: typeof value.from === 'string' ? value.from : '',
             items: value.items
               .filter(item => item !== null && typeof item === 'object' && typeof item.name === 'string')
@@ -689,7 +872,8 @@ window.__ModuleLoader__.load({
         let count = 0
         for (const [fileId, value] of Array.from(map).reverse()) {
           if (count >= 800) break
-          out[fileId] = { from: value.from, items: value.items.slice(0, 40) }
+          out[fileId] = { source: value.source, from: value.from,
+            items: value.items.map(({ name, type }) => ({ name, type })) }
           count += 1
         }
         window.localStorage.setItem(DEPS_KEY, JSON.stringify(out))
@@ -701,28 +885,44 @@ window.__ModuleLoader__.load({
     const TASKS_KEY = 'hgdb-convert-studio.tasks.v1'
     const TASK_ORIGINS = ['source', 'local', 'sql']
 
-    function loadTasks() {
-      try {
-        if (typeof window === 'undefined' || !window.localStorage) return []
-        const raw = window.localStorage.getItem(TASKS_KEY)
-        if (typeof raw !== 'string' || raw === '') return []
-        const parsed = JSON.parse(raw)
-        if (!Array.isArray(parsed)) return []
-        return parsed.filter(item => item !== null && typeof item === 'object'
-          && typeof item.id === 'string' && typeof item.name === 'string'
-          && TASK_ORIGINS.includes(item.origin))
-          .map(item => ({ ...item, status: item.status === 'reading' ? 'new' : item.status }))
-      } catch {
-        return []
+    function readTasks(normalizeStatus = true) {
+      const raw = window.localStorage.getItem(TASKS_KEY)
+      if (raw === null) return []
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed) || parsed.some(item => !item || typeof item.id !== 'string'
+        || typeof item.name !== 'string' || !TASK_ORIGINS.includes(item.origin))) {
+        throw new Error('Invalid task records')
       }
+      return normalizeStatus ? parsed.map(item => item.status === 'reading' ? { ...item, status: 'new' } : item) : parsed
+    }
+    function loadTasks() {
+      try { return readTasks() }
+      catch { return [] }
     }
 
-    function saveTaskList(list) {
+    const sameTaskRecord = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+    function saveTaskList(list, previous) {
       try {
-        if (typeof window === 'undefined' || !window.localStorage) return
-        window.localStorage.setItem(TASKS_KEY, JSON.stringify(list))
+        const stored = readTasks(false)
+        const before = new Map(previous.map(task => [task.id, task]))
+        const proposed = new Map(list.map(task => [task.id, task]))
+        const merged = new Map(stored.map(task => [task.id, task]))
+        for (const id of new Set([...before.keys(), ...proposed.keys()])) {
+          const base = before.get(id)
+          const next = proposed.get(id)
+          if (base === next) continue
+          const current = merged.get(id)
+          const comparableCurrent = base?.status === 'new' && current?.status === 'reading' ? { ...current, status: 'new' } : current
+          if (!sameTaskRecord(comparableCurrent, base)) return 'conflict'
+          if (next === undefined) merged.delete(id)
+          else merged.set(id, next)
+        }
+        const result = [...new Set([...proposed.keys(), ...merged.keys()])]
+          .filter(id => merged.has(id)).map(id => merged.get(id))
+        window.localStorage.setItem(TASKS_KEY, JSON.stringify(result))
+        return result
       } catch {
-        /* persistence is best effort */
+        return false
       }
     }
 
@@ -764,6 +964,9 @@ window.__ModuleLoader__.load({
       depsFetchHint: '从源库读取当前对象依赖的表 / 视图 / 例程，并显示 DDL',
       depsRefetch: '重新获取依赖',
       depsHostStale: 'Host 侧缺少依赖读取接口（HTTP 404）：请完全退出并重启 DSH 后再试；在此之前显示的是静态识别结果。',
+      depsIncomplete: '依赖查询结果不完整，未能读取：{catalogs}。',
+      depsTruncated: '依赖数量超过查询上限，仅显示部分结果。部署排序不会使用这份结果。',
+      depsPrefetchReview: '有 {count} 个对象的依赖需要复查：{names}',
       depsFetching: '正在读取依赖…',
       depsStaticHint: '静态识别仅供参考；正在读取源库依赖，也可以点右上角「获取依赖」重试。',
       depsDbEmpty: '源库未返回依赖对象。',
@@ -801,6 +1004,10 @@ window.__ModuleLoader__.load({
       copied: '提示词已复制。',
       copyFailed: '复制失败，请手动选中提示词复制。',
       storageWriteFailed: '本地存储写入失败（可能已满），刚才的改动没有保存；请先导出内容再清理旧任务。',
+      sqlWritesPending: '正在保存 SQL 改动…',
+      sqlWritesFailed: '有未保存的 SQL 改动',
+      sqlWriteConflict: '另一个窗口修改了同一文件。已保留当前改动，重试保存会覆盖冲突版本。',
+      retrySqlSave: '重试保存',
       sampleLoaded: '已填入示例函数。',
       flowHint: '会话会自动选中「HGDB Convert Studio」智能体，并把这段请求填进输入框；按回车开始。',
       preset: '预设：hgdb-convert-studio',
@@ -838,6 +1045,11 @@ window.__ModuleLoader__.load({
       resultTitle: '转换结果',
       quickConvertLocal: '快速转换（本地）',
       deepConvert: 'AI在线转换',
+      conversionWaitTimeout: '等待 AI 转换完成超时，未保存部分输出。',
+      conversionSourceChanged: '源 SQL 已修改，请重新转换。',
+      conversionSnapshotMissing: '无法恢复原转换参数，请重新转换。',
+      conversionSnapshotWriteFailed: '无法保存转换进度。本次转换会继续，请保持页面打开。',
+      conversionInvalidResponse: 'AI 会话返回了无法读取的转换响应。',
       localWarnings: '需人工复核',
       'warn.package': 'PACKAGE 需拆分为函数/过程',
       'warn.trigger': 'TRIGGER 需改写',
@@ -912,6 +1124,8 @@ window.__ModuleLoader__.load({
       connDelete: '删除',
       connSave: '保存',
       connSaved: '已保存连接',
+      connReadFailed: '无法读取已保存的连接。请检查本地存储后重新打开工作台。',
+      connWriteConflict: '连接已在另一个窗口变更。请重新加载工作台后再操作。',
       connSavedMemoryOnly: '连接已保存在内存，但密码无法加密持久化（浏览器缺少 Web Crypto / IndexedDB）；刷新后会要求重新输入密码',
       passwordUnreadable: '原保存的密码无法解密（浏览器密钥可能已丢失），请重新输入密码。',
       passwordSavedHint: '已保存密码',
@@ -985,8 +1199,19 @@ window.__ModuleLoader__.load({
       executing: '执行中…',
       execMissing: '请先在「管理连接」选择目标库连接',
       execNoSql: '没有可执行的转换结果',
+      execDialectChanged: '转换结果的目标方言与当前连接不一致，请重新转换。',
+      execDialectUnknown: '这个结果没有记录目标方言。请重新转换，或在当前目标下核对并保存人工修订。',
+      migrationSkipped: '跳过 {count} 个对象',
+      migrationStaleResult: '需要重新转换',
+      sourceObjectUnconfirmed: '源对象未在最近一次读取中确认，请重新读库。',
+      zipExportTooLarge: 'SQL 文件数量或大小超过 ZIP 导出上限，请分批导出。',
+      migrationFailedResult: '转换失败',
+      execDestinationChanged: '部署目标配置已变更，请重新预检后再执行。',
+      manualSqlEditStale: '源 SQL 或转换结果已变更，请重新打开编辑器。',
       execDone: '执行完成：成功 / 失败',
       needsReview: '需人工复核',
+      localConversionSourceChanged: '有 {count} 个文件的源 SQL 已修改，请重新转换。',
+      executionRecoveryWriteFailed: '部分部署批次无法保存恢复记录。部署会继续，请保持页面打开；若中断，请先到目标库核对执行结果。',
       connNone: '不使用连接',
       sourceDb: '源端',
       sourceNone: '不使用源库',
@@ -1238,6 +1463,7 @@ window.__ModuleLoader__.load({
       taskRestoreAllDetails: '将导入 {tasks} 个任务、{objects} 个对象。重名任务会自动追加编号。',
       taskRestoreDone: '任务已导入为本地副本。执行前请绑定目标库并重新转换。',
       taskRestoreInvalid: '备份文件无效或版本不受支持。',
+      taskRestoreWriteFailed: '无法保存导入的任务和 SQL 文件，请检查本地存储后重试。',
       taskBackupHistory: '备份中的执行状态',
       restorePreview: '任务备份预览',
       restorePreviewDetails: '{objects} 个对象 · {mode} · schema {schema} · {history} 条历史执行记录',
@@ -1311,7 +1537,9 @@ window.__ModuleLoader__.load({
       execUnknownHint: '执行中断，目标库可能已应用部分 SQL。请核对目标对象后再执行。',
       latestReadTiming: '最近获取',
       readCatalogChanged: '源库对象清单在获取期间发生变化，已从第一页重新校验。',
+      readCheckpointInvalid: '本地读取断点无效，正在从第一页重新读取。',
       readIncompletePage: '本页有对象未能读取完整 DDL。已保留之前完成的页，可再次获取续读。',
+      readCheckpointUnavailable: '本地断点缓存不可用。若本次读取中断，可能需要从头读取。',
       latestExecTiming: '最近执行',
       timingSummary: '{objects} 个对象 · 总耗时 {seconds}s',
       timingExecCounts: '{batches} 批 · 重试 {retries} 个',
@@ -1340,6 +1568,9 @@ window.__ModuleLoader__.load({
       taskStepExecuteHint: '在目标库执行转换结果',
       taskOpen: '打开任务',
       taskSaved: '任务已保存',
+      taskReadFailed: '无法读取已保存的任务。请检查本地存储后重新打开工作台。',
+      taskWriteConflict: '任务已在另一个窗口变更，请重新加载工作台后再操作。',
+      stateReadFailed: '无法读取已保存的工作台状态。请检查本地存储后重新打开工作台。',
       sqlserverNeedsAi: 'SQL Server 本地规则暂未支持，请对该文件使用「AI 在线转换」',
       mysqlRoutineNeedsAi: '存储过程/触发器/事件在 MySQL 兼容目标需要「AI 在线转换」（本地仅做最小改写）',
       taskReadDone: '已读取 {count} 个对象',
@@ -1632,6 +1863,9 @@ window.__ModuleLoader__.load({
       depsFetchHint: 'Read the tables, views and routines this object depends on, with DDL',
       depsRefetch: 'Refresh dependencies',
       depsHostStale: 'The host has no dependency endpoint (HTTP 404). Restart DSH and try again; static detection is shown until then.',
+      depsIncomplete: 'Dependency results are incomplete. Could not read: {catalogs}.',
+      depsTruncated: 'Dependencies exceeded the query limit. Only partial results are shown and excluded from deployment ordering.',
+      depsPrefetchReview: 'Review dependencies for {count} object(s): {names}',
       depsFetching: 'Reading dependencies…',
       depsStaticHint: 'Static detection only; reading dependencies from the source now, or click “Get dependencies” to retry.',
       depsDbEmpty: 'The source returned no dependencies.',
@@ -1669,6 +1903,10 @@ window.__ModuleLoader__.load({
       copied: 'Prompt copied.',
       copyFailed: 'Copy failed; select the prompt and copy manually.',
       storageWriteFailed: 'Could not write local storage (it may be full); the last change was not saved. Export your work, then remove old tasks.',
+      sqlWritesPending: 'Saving SQL changes…',
+      sqlWritesFailed: 'Unsaved SQL changes',
+      sqlWriteConflict: 'Another window changed the same file. Your changes are preserved. Retrying will overwrite the conflicting version.',
+      retrySqlSave: 'Retry save',
       sampleLoaded: 'Sample inserted.',
       flowHint: 'The session selects the "HGDB Convert Studio" agent and fills this request into the composer; press Enter to start.',
       preset: 'Agent: hgdb-convert-studio',
@@ -1706,6 +1944,11 @@ window.__ModuleLoader__.load({
       resultTitle: 'Result',
       quickConvertLocal: 'Quick convert (local)',
       deepConvert: 'AI online convert',
+      conversionWaitTimeout: 'Timed out waiting for AI conversion to finish. Partial output was discarded.',
+      conversionSourceChanged: 'The source SQL changed. Run the conversion again.',
+      conversionSnapshotMissing: 'The original conversion settings could not be restored. Run the conversion again.',
+      conversionSnapshotWriteFailed: 'Could not save conversion progress. Keep this page open while conversion continues.',
+      conversionInvalidResponse: 'The AI session returned an invalid conversion response.',
       localWarnings: 'Needs review',
       'warn.package': 'PACKAGE needs splitting into routines',
       'warn.trigger': 'TRIGGER needs a rewrite',
@@ -1780,6 +2023,8 @@ window.__ModuleLoader__.load({
       connDelete: 'Delete',
       connSave: 'Save',
       connSaved: 'Connection saved',
+      connReadFailed: 'Could not read saved connections. Check local storage and reopen the workbench.',
+      connWriteConflict: 'The connection changed in another window. Reload the workbench and try again.',
       connSavedMemoryOnly: 'Connection kept in memory only: the browser cannot encrypt the password (Web Crypto / IndexedDB unavailable), so it will have to be entered again after a reload.',
       passwordUnreadable: 'The saved password could not be decrypted (the browser key may be gone). Enter it again.',
       passwordSavedHint: 'Password saved',
@@ -1851,8 +2096,19 @@ window.__ModuleLoader__.load({
       executing: 'Executing\u2026',
       execMissing: 'Choose a target connection first',
       execNoSql: 'No converted SQL to execute',
+      execDialectChanged: 'The result was converted for a different target dialect. Run conversion again.',
+      execDialectUnknown: 'This result has no recorded target dialect. Convert it again or review and save it for the current target.',
+      migrationSkipped: 'Skipped {count} object(s)',
+      migrationStaleResult: 'Reconversion required',
+      sourceObjectUnconfirmed: 'The source object was not confirmed in the last read. Read the source again.',
+      zipExportTooLarge: 'This export exceeds ZIP size or entry limits. Export smaller batches.',
+      migrationFailedResult: 'Conversion failed',
+      execDestinationChanged: 'The deployment target changed. Run preflight again before deploying.',
+      manualSqlEditStale: 'The source SQL or conversion result changed. Reopen the editor.',
       execDone: 'Execute done: ok / failed',
       needsReview: 'Needs review',
+      localConversionSourceChanged: 'Source SQL changed in {count} file(s). Run conversion again for those files.',
+      executionRecoveryWriteFailed: 'Recovery records could not be saved for some deployment batches. Keep this page open while deployment continues. If interrupted, verify the results in the target database.',
       connNone: 'No connection',
       sourceDb: 'Source',
       sourceNone: 'No source',
@@ -2105,6 +2361,7 @@ window.__ModuleLoader__.load({
       taskRestoreAllDetails: 'Import {tasks} tasks and {objects} objects. Duplicate names receive a numeric suffix.',
       taskRestoreDone: 'Imported as a local copy. Bind a target and convert again before execution.',
       taskRestoreInvalid: 'Invalid or unsupported backup file.',
+      taskRestoreWriteFailed: 'Could not save the imported tasks and SQL files. Check local storage and try again.',
       taskBackupHistory: 'Execution status in backup',
       restorePreview: 'Preview task backup',
       restorePreviewDetails: '{objects} objects · {mode} · schema {schema} · {history} historical execution records',
@@ -2178,7 +2435,9 @@ window.__ModuleLoader__.load({
       execUnknownHint: 'Execution was interrupted. The target may have applied some SQL. Check the target objects before running again.',
       latestReadTiming: 'Last read',
       readCatalogChanged: 'The source catalog changed during the read. Restarting from page one.',
+      readCheckpointInvalid: 'The local checkpoint is invalid. Restarting from page one.',
       readIncompletePage: 'Some DDL could not be read on this page. Completed pages were kept for the next read.',
+      readCheckpointUnavailable: 'Local checkpoints are unavailable. An interrupted read may need to restart from the beginning.',
       latestExecTiming: 'Last execution',
       timingSummary: '{objects} objects · {seconds}s total',
       timingExecCounts: '{batches} batches · {retries} retried',
@@ -2207,6 +2466,9 @@ window.__ModuleLoader__.load({
       taskStepExecuteHint: 'Execute the converted SQL on the target database',
       taskOpen: 'Open task',
       taskSaved: 'Task saved',
+      taskReadFailed: 'Could not read saved tasks. Check local storage and reopen the workbench.',
+      taskWriteConflict: 'The task changed in another window. Reload the workbench and try again.',
+      stateReadFailed: 'Could not read saved workbench state. Check local storage and reopen the workbench.',
       sqlserverNeedsAi: 'Local SQL Server rules are not supported yet; use AI conversion for this file',
       mysqlRoutineNeedsAi: 'Procedures/triggers/events need AI conversion for MySQL-compatible targets (local pass is minimal)',
       taskReadDone: '{count} objects read',
@@ -4757,6 +5019,7 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, #2563eb 12%, transpar
     }
 
     function buildZipBlob(entries) {
+      if (entries.length >= 0xFFFF) throw new RangeError('ZIP entry limit')
       const encoder = new TextEncoder()
       const stamp = new Date()
       const dosTime = ((stamp.getHours() << 11) | (stamp.getMinutes() << 5) | (stamp.getSeconds() >> 1)) & 0xFFFF
@@ -4766,7 +5029,10 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, #2563eb 12%, transpar
       let offset = 0
       for (const entry of entries) {
         const nameBytes = encoder.encode(entry.name)
+        if (nameBytes.length > 0xFFFF) throw new RangeError('ZIP file name limit')
         const data = encoder.encode(entry.text)
+        if (data.length >= 0xFFFFFFFF
+          || offset + 30 + nameBytes.length + data.length >= 0xFFFFFFFF) throw new RangeError('ZIP entry size limit')
         const checksum = crc32(data)
         const local = new Uint8Array(30 + nameBytes.length)
         const lv = new DataView(local.buffer)
@@ -4807,6 +5073,7 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, #2563eb 12%, transpar
         offset += local.length + data.length
       }
       const directorySize = directory.reduce((sum, part) => sum + part.length, 0)
+      if (directorySize >= 0xFFFFFFFF || offset + directorySize + 22 >= 0xFFFFFFFF) throw new RangeError('ZIP archive size limit')
       const end = new Uint8Array(22)
       const ev = new DataView(end.buffer)
       ev.setUint32(0, 0x06054b50, true)
@@ -7632,6 +7899,9 @@ ${disable}`,
       const target = connections.find(conn => conn.id === task.targetId && isTargetKind(conn.kind))
       return target === undefined ? taskCompatMode(task) : compatModeForKind(target.kind)
     }
+    const resultDialectMismatch = (file, dialect) =>
+      COMPAT_MODES.includes(file.conversionRoute?.target) && file.conversionRoute.target !== dialect
+    const resultDialectUnknown = file => !COMPAT_MODES.includes(file.conversionRoute?.target)
 
     function engineLabel(engine) {
       if (engine === 'oracle') return 'Oracle'
@@ -8468,6 +8738,23 @@ ${disable}`,
       const fileDatabaseRef = React.useRef(null)
       const fileWritesRef = React.useRef(Promise.resolve())
       const unsavedFilesRef = React.useRef(new Map())
+      const unsavedFileBasesRef = React.useRef(new Map())
+      const hydratedFileBasesRef = React.useRef(new WeakMap())
+      const pendingLocalFilesRef = React.useRef(new Map())
+      const localFileConflictRef = React.useRef(false)
+      const [localFileConflict, setLocalFileConflict] = React.useState(false)
+      const [pendingFileWrites, setPendingFileWrites] = React.useState(0)
+      const [fileSaveFailed, setFileSaveFailed] = React.useState(false)
+      const hasUnsavedSql = pendingFileWrites > 0 || fileSaveFailed
+      React.useEffect(() => {
+        if (!hasUnsavedSql) return
+        const confirmUnsavedSql = (event) => {
+          event.preventDefault()
+          event.returnValue = true
+        }
+        window.addEventListener('beforeunload', confirmUnsavedSql)
+        return () => window.removeEventListener('beforeunload', confirmUnsavedSql)
+      }, [hasUnsavedSql])
       const [filesStorageReady, setFilesStorageReady] = React.useState(false)
       React.useEffect(() => {
         let disposed = false
@@ -8486,8 +8773,13 @@ ${disable}`,
             const next = migrated.map(file => file.execStatus === 'running'
               ? { ...file, execStatus: 'unknown', execAt: undefined, execNote: '' } : file)
             if (next.length || readStoredState().sqlFilesIndexed) {
+              next.forEach((file, index) => {
+                if (file !== migrated[index]) hydratedFileBasesRef.current.set(file, migrated[index])
+              })
               filesRef.current = next
               setFiles(next)
+            } else {
+              for (const file of filesRef.current) hydratedFileBasesRef.current.set(file, undefined)
             }
             writeStoredState({ files: undefined, sqlFilesIndexed: true })
           } catch {
@@ -8531,6 +8823,7 @@ ${disable}`,
           if (file === null || typeof file !== 'object' || typeof file.id !== 'string') continue
           if (removedFileIdsRef.current.has(file.id)) continue
           if (typeof file.taskId === 'string' && deletedTaskIdsRef.current.has(file.taskId)) continue
+          if (pendingLocalFilesRef.current.has(file.id)) continue
           const mine = byId.get(file.id)
           if (mine === undefined) {
             byId.set(file.id, file)
@@ -8544,25 +8837,46 @@ ${disable}`,
         }
         return changed ? [...byId.values()] : list
       }
-      const persistFiles = (list) => {
+      const persistFiles = (list, retry = false) => {
         const db = fileDatabaseRef.current
         if (db) {
-          const changes = fileDatabaseChanges(filesRef.current, list)
+          const previous = filesRef.current
+          const changes = fileDatabaseChanges(previous, list)
+          const hydratedBases = hydratedFileBasesRef.current
+          const bases = new Map(previous.map(file => [file.id, hydratedBases.has(file) ? hydratedBases.get(file) : file]))
+          setPendingFileWrites(count => count + 1)
           fileWritesRef.current = fileWritesRef.current.then(async () => {
             for (const file of changes.put) unsavedFilesRef.current.set(file.id, file)
             for (const id of changes.remove) unsavedFilesRef.current.set(id, null)
             const put = []
             const remove = []
             for (const [id, file] of unsavedFilesRef.current) {
+              if (!unsavedFileBasesRef.current.has(id)) unsavedFileBasesRef.current.set(id, bases.get(id))
               if (file === null) remove.push(id)
               else put.push(file)
             }
-            await writeFileDatabase(db, { put, remove })
+            if (localFileConflictRef.current && !retry) return
+            const overwriteConflict = retry && localFileConflictRef.current
+            await writeFileDatabase(db, { put, remove }, overwriteConflict ? undefined : unsavedFileBasesRef.current)
             unsavedFilesRef.current.clear()
+            unsavedFileBasesRef.current.clear()
+            localFileConflictRef.current = false
+            setLocalFileConflict(false)
+            setFileSaveFailed(false)
             try { window.localStorage.setItem(FILE_DB_SIGNAL, String(Date.now()) + Math.random()) } catch { /* Best effort. */ }
-          }).catch(() => setStatus({ text: t('storageWriteFailed'), kind: 'error' }))
+          }).catch(error => {
+            if (error?.name === 'FileWriteConflict') {
+              localFileConflictRef.current = true
+              setLocalFileConflict(true)
+            }
+            setFileSaveFailed(true)
+          })
+            .finally(() => setPendingFileWrites(count => count - 1))
           return { next: list, written: undefined }
         }
+        const changes = fileDatabaseChanges(filesRef.current, list)
+        for (const file of changes.put) pendingLocalFilesRef.current.set(file.id, file)
+        for (const id of changes.remove) pendingLocalFilesRef.current.set(id, null)
         let storedRaw = null
         try {
           storedRaw = typeof window === 'undefined' || !window.localStorage ? null : window.localStorage.getItem(STORAGE_KEY)
@@ -8570,9 +8884,22 @@ ${disable}`,
           storedRaw = null
         }
         const next = storedRaw !== null && storedRaw !== storedRawRef.current ? mergeExternalFiles(list, storedRaw) : list
+        if (localFileConflictRef.current && !retry) return { next, written: false }
         const written = writeStoredState({ files: next, filesVersion: STORE_VERSION })
-        if (typeof written === 'string') storedRawRef.current = written
+        setFileSaveFailed(written === false)
+        if (typeof written === 'string') {
+          storedRawRef.current = written
+          pendingLocalFilesRef.current.clear()
+          localFileConflictRef.current = false
+          setLocalFileConflict(false)
+        }
         return { next, written }
+      }
+      const retryFileSave = () => {
+        if (pendingFileWrites || !fileSaveFailed) return
+        const { next } = persistFiles(filesRef.current, true)
+        filesRef.current = next
+        setFiles(next)
       }
       const commitFiles = (updater) => {
         const current = filesRef.current
@@ -8586,25 +8913,31 @@ ${disable}`,
         filesRef.current = next
         setFiles(next)
         if (written === false) setStatus({ text: t('storageWriteFailed'), kind: 'error' })
+        return written !== false
       }
       const applyConversionResult = (file, patch) => {
-        const { replaceManual, ...changes } = patch
+        const { replaceManual, expectedSource, ...changes } = patch
+        if (expectedSource !== undefined && file.sql !== expectedSource) return file
         if (!canReplaceManualResult(file, patch)) return file
+        if (patch.status === 'error' && typeof file.result === 'string' && file.result.trim() !== '') {
+          return { ...file, note: patch.note, updatedAt: patch.updatedAt }
+        }
         const result = patch.result ?? ''
         const execution = patch.status === 'ok' && result.trim() !== '' && result === file.result
           ? {}
           : { execStatus: undefined, execChange: undefined, execNote: '', execAt: undefined, execBeforeLast: undefined, deploymentCheck: undefined }
         return { ...file, aiConverted: false, manualResult: false, manualBaseSql: undefined, ...changes, result,
           requiresReconversion: patch.status === 'ok' ? false : file.requiresReconversion,
-          conversionRoute: { engine: fileEngine(file), target: resultDialect, schema: schema.trim() }, ...execution }
+          conversionRoute: patch.conversionRoute ?? { engine: fileEngine(file), target: resultDialect, schema: schema.trim() }, ...execution }
       }
       const saveFileConversion = (id, patch) => {
-        commitFiles(list => list.map(file => file.id === id ? applyConversionResult(file, patch) : file))
+        return commitFiles(list => list.map(file => file.id === id ? applyConversionResult(file, patch) : file))
       }
       /** 清掉一条文件的转换与执行结果，保留源 SQL。 */
       const clearedFile = (file) => ({
         ...file,
         result: '',
+        aiConverted: undefined,
         status: 'idle',
         note: '',
         warnings: undefined,
@@ -8615,6 +8948,9 @@ ${disable}`,
         execNote: '',
         execAt: undefined,
         execBeforeLast: undefined,
+        execErrorLine: undefined,
+        execCauseId: undefined,
+        execAttemptAt: undefined,
         deploymentCheck: undefined,
         manualResult: undefined,
         manualBaseSql: undefined,
@@ -8686,18 +9022,26 @@ ${disable}`,
       const [connectionsReady, setConnectionsReady] = React.useState(false)
       React.useEffect(() => {
         let active = true
-        hydrateConnections(loadConnections())
+        Promise.resolve().then(readConnections).then(hydrateConnections)
           .then((list) => {
             if (!active) return
             setConnections(list)
             setConnectionsReady(true)
           })
           .catch(() => {
-            if (active) setConnectionsReady(true)
+            if (active) setStatus({ text: t('connReadFailed'), kind: 'error' })
           })
         return () => { active = false }
       }, [])
       const [tasks, setTasks] = React.useState(loadTasks)
+      React.useEffect(() => {
+        try { readStoredStateStrict() }
+        catch { setStatus({ text: t('stateReadFailed'), kind: 'error' }) }
+      }, [])
+      React.useEffect(() => {
+        try { readTasks() }
+        catch { setStatus({ text: t('taskReadFailed'), kind: 'error' }) }
+      }, [])
       const [activeTaskId, setActiveTaskId] = React.useState(typeof initial.activeTaskId === 'string' ? initial.activeTaskId : '')
       const [wizard, setWizard] = React.useState(null)
       const [connDraft, setConnDraft] = React.useState(null)
@@ -8726,6 +9070,8 @@ ${disable}`,
       const jobRef = React.useRef(job)
       const selectedTaskRef = React.useRef(activeTaskId)
       selectedTaskRef.current = activeTaskId
+      const executionTargetRef = React.useRef(null)
+      executionTargetRef.current = { connections, targetConnId, schema }
       const lockedTaskId = job?.taskId
       const isTaskLocked = (id) => (jobRef.current ?? job)?.taskId === id
       jobRef.current = job
@@ -8798,6 +9144,15 @@ ${disable}`,
       const textareaRef = React.useRef(null)
       const fileInputRef = React.useRef(null)
       const tasksRef = React.useRef(tasks)
+      const dependencyContext = (file) => {
+        const task = tasksRef.current.find(item => item.id === file.taskId)
+        const conn = executionTargetRef.current.connections.find(item => item.id === task?.sourceId)
+        return task?.origin === 'source' && conn ? { conn, source: dependencySource(file, conn, task.schema) } : undefined
+      }
+      const cachedDependencies = (file) => {
+        const cached = depsCacheRef.current.get(file.id)
+        return cached?.source === dependencyContext(file)?.source ? cached : undefined
+      }
       const resumedRef = React.useRef(false)
       const interruptibleJobRef = React.useRef(null)
       const workspaceId = useWorkspaces((state) => {
@@ -8816,20 +9171,32 @@ ${disable}`,
           const snapshot = filesRef.current
           void fileWritesRef.current.then(() => readFileDatabase(db)).then(valid => {
             if (filesRef.current !== snapshot) return
-            const next = valid.filter(file => !removedFileIdsRef.current.has(file.id) && !deletedTaskIdsRef.current.has(file.taskId))
+            const byId = new Map(valid.map(file => [file.id, file]))
+            for (const [id, file] of unsavedFilesRef.current) {
+              if (file === null) byId.delete(id)
+              else byId.set(id, file)
+            }
+            const next = [...byId.values()].filter(file => !removedFileIdsRef.current.has(file.id) && !deletedTaskIdsRef.current.has(file.taskId))
             filesRef.current = next
             setFiles(next)
           }).catch(() => {})
         } else if (Array.isArray(stored.files)) {
           const valid = stored.files.filter(file => file !== null && typeof file === 'object'
             && typeof file.id === 'string' && typeof file.name === 'string')
-          setFiles(valid)
-          filesRef.current = valid
+          const byId = new Map(valid.map(file => [file.id, file]))
+          for (const [id, file] of pendingLocalFilesRef.current) {
+            if (file === null) byId.delete(id)
+            else byId.set(id, file)
+          }
+          const next = [...byId.values()]
+          setFiles(next)
+          filesRef.current = next
         }
         const storedTasks = loadTasks()
         tasksRef.current = storedTasks
         setTasks(storedTasks)
       }
+      /** @param {JobState['kind']} kind @param {Partial<JobState>} [patch] */
       const beginJob = (kind, patch = {}) => {
         suppressJobRef.current = 0
         const record = {
@@ -8850,21 +9217,25 @@ ${disable}`,
         writeJobState(record)
         return record
       }
+      /** @param {Partial<JobState>} patch */
       const updateJob = (patch) => {
         const base = jobRef.current
         if (base === null) return
         const next = { ...base, ...patch, heartbeat: Date.now() }
         jobRef.current = next
         setJob(next)
-        writeJobState(next)
+        writeJobState(next, base)
       }
       const endJob = () => {
-        if (jobRef.current === null) return
+        const current = jobRef.current
+        if (current === null) return
         jobRef.current = null
         setJob(null)
         ownJobRef.current = 0
-        writeJobState(null)
+        writeJobState(null, current)
+        try { window.localStorage.removeItem(jobCancelKey(current)) } catch { /* Best effort. */ }
       }
+      /** @param {JobState['kind']} kind @param {Partial<JobState>} details */
       const startInterruptibleJob = (kind, details) => {
         const controller = new AbortController()
         const record = beginJob(kind, details)
@@ -8873,7 +9244,7 @@ ${disable}`,
         return {
           signal: controller.signal,
           wait: (result) => Promise.race([result, stopped]),
-          cancelled: () => controller.signal.aborted || readJobCancelStamp() >= record.startedAt,
+          cancelled: () => controller.signal.aborted || jobCancelRequested(record),
           finish: () => {
             if (interruptibleJobRef.current !== controller) return
             interruptibleJobRef.current = null
@@ -8892,7 +9263,7 @@ ${disable}`,
       const stopJob = () => {
         const current = jobRef.current ?? job
         if (current === null) return
-        requestJobCancel()
+        requestJobCancel(current)
         suppressJobRef.current = Date.now() + 8000
         if (current.kind !== 'execute') {
           interruptibleJobRef.current?.abort()
@@ -8912,7 +9283,7 @@ ${disable}`,
             }).catch(() => {})
           }
           if (jobRef.current === null) {
-            writeJobState(null)
+            writeJobState(null, current)
             setJob(null)
           }
           setStatus({ text: t(current.kind === 'read' ? 'jobReadStopped' : 'jobConvertStopped'), kind: '' })
@@ -8955,7 +9326,7 @@ ${disable}`,
         setExecuting(false)
         setExecFileId('')
         if (jobRef.current === null) {
-          writeJobState(null)
+          writeJobState(null, current)
           setJob(null)
         } else endJob()
         setStatus({ text: t('jobStopped'), kind: '' })
@@ -8966,7 +9337,7 @@ ${disable}`,
         const timer = setInterval(() => {
           const current = jobRef.current
           const owned = current !== null && ownJobRef.current === current.startedAt
-          if (owned && interruptibleJobRef.current !== null && readJobCancelStamp() >= current.startedAt) {
+          if (owned && interruptibleJobRef.current !== null && jobCancelRequested(current)) {
             interruptibleJobRef.current.abort()
           }
           const stored = readJobState()
@@ -8976,7 +9347,7 @@ ${disable}`,
               setJobElapsed(Math.max(0, Math.round((Date.now() - current.startedAt) / 1000)))
               return
             }
-            writeJobState(null)
+            if (stored?.sessionId === PAGE_SESSION && jobIsStale(stored)) writeJobState(null, stored)
             setJob(null)
             refreshStoredSnapshot()
             return
@@ -9005,10 +9376,7 @@ ${disable}`,
           if (Date.now() < suppressJobRef.current) return
           const stored = readJobState()
           if (stored === null) return
-          if (stored.sessionId !== PAGE_SESSION) {
-            writeJobState(null)
-            return
-          }
+          if (stored.sessionId !== PAGE_SESSION) return
           if (jobIsStale(stored)) return
           setJob(stored)
           setJobElapsed(Math.max(0, Math.round((Date.now() - stored.startedAt) / 1000)))
@@ -9033,7 +9401,8 @@ ${disable}`,
               /* page is going away */
             }
           }
-          writeJobState(null)
+          const current = jobRef.current
+          if (current && ownJobRef.current === current.startedAt) writeJobState(null, current)
         }
         window.addEventListener('pagehide', onPageHide)
         return () => window.removeEventListener('pagehide', onPageHide)
@@ -9420,7 +9789,7 @@ ${disable}`,
             refreshStoredSnapshot()
             return
           }
-          if (event.key !== STORAGE_KEY || typeof event.newValue !== 'string') return
+          if (fileDatabaseRef.current || event.key !== STORAGE_KEY || typeof event.newValue !== 'string') return
           storedRawRef.current = event.newValue
           let parsed
           try {
@@ -9429,14 +9798,28 @@ ${disable}`,
             return
           }
           const incoming = parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.files) ? parsed.files : []
-          if (incoming.length === 0) return
+          if (!Array.isArray(parsed?.files)) return
+          if (pendingLocalFilesRef.current.size > 0) {
+            let previous
+            try { previous = JSON.parse(event.oldValue)?.files } catch { /* No usable previous snapshot. */ }
+            const previousById = new Map((Array.isArray(previous) ? previous : []).map(file => [file?.id, file]))
+            const incomingById = new Map(incoming.map(file => [file?.id, file]))
+            for (const id of pendingLocalFilesRef.current.keys()) {
+              if (JSON.stringify(previousById.get(id)) !== JSON.stringify(incomingById.get(id))) {
+                localFileConflictRef.current = true
+                setLocalFileConflict(true)
+                break
+              }
+            }
+          }
           const byId = new Map()
           for (const file of filesRef.current) byId.set(file.id, file)
           let changed = false
           for (const file of incoming) {
             if (file === null || typeof file !== 'object' || typeof file.id !== 'string') continue
             if (removedFileIdsRef.current.has(file.id)) continue
-          if (typeof file.taskId === 'string' && deletedTaskIdsRef.current.has(file.taskId)) continue
+            if (typeof file.taskId === 'string' && deletedTaskIdsRef.current.has(file.taskId)) continue
+            if (pendingLocalFilesRef.current.has(file.id)) continue
             const mine = byId.get(file.id)
             if (mine === undefined) {
               byId.set(file.id, file)
@@ -9518,14 +9901,27 @@ ${disable}`,
         setActiveId(file.id)
         setView('studio')
       }
-      const persistTasks = (list) => {
+      const updateTasks = (list) => {
         tasksRef.current = list
         setTasks(list)
-        saveTaskList(list)
+      }
+      const persistTasks = (list, previous = tasksRef.current) => {
+        return withStorageLock(TASKS_KEY, () => {
+          const saved = saveTaskList(list, previous)
+          if (!Array.isArray(saved)) {
+            setStatus({ text: t(saved === 'conflict' ? 'taskWriteConflict' : 'storageWriteFailed'), kind: 'error' })
+            return false
+          }
+          updateTasks(saved)
+          return true
+        }).catch(() => {
+          setStatus({ text: t('storageWriteFailed'), kind: 'error' })
+          return false
+        })
       }
       const patchTask = (id, patch) => {
         const next = tasksRef.current.map(task => (task.id === id ? { ...task, ...patch } : task))
-        persistTasks(next)
+        return persistTasks(next)
       }
       const openTaskWizard = (task) => {
         if (task && isTaskLocked(task.id)) return
@@ -9544,6 +9940,7 @@ ${disable}`,
             : (looksLikeMysql((files.find(file => file.taskId === task.id) ?? {}).sql ?? '') ? 'mysql' : 'oracle'))
           : 'oracle'
         setWizard({
+          originalTask: editing ? task : undefined,
           editingId: editing ? task.id : '',
           step: 0,
           name: editing ? task.name : '',
@@ -9677,15 +10074,17 @@ ${disable}`,
           confirmLabel: t('delete'),
         }))) return
         if (isTaskLocked(task.id)) return
-        try { await taskExecutionRuns(fileDatabaseRef.current, task.id, null) }
-        catch { setStatus({ text: t('storageWriteFailed'), kind: 'error' }); return }
+        if (!sameTaskRecord(tasksRef.current.find(item => item.id === task.id), task)) {
+          setStatus({ text: t('taskWriteConflict'), kind: 'error' })
+          return
+        }
+        if (!await persistTasks(tasksRef.current.filter(item => item.id !== task.id))) return
+        const remaining = tasksRef.current
         deletedTaskIdsRef.current.add(task.id)
-        const remaining = tasksRef.current.filter(item => item.id !== task.id)
-        persistTasks(remaining)
-        commitFiles(list => {
+        const cleaned = await saveCleanedFiles(list => {
           const next = list.filter(file => file.taskId !== task.id)
           return next.length === 0 ? [makeFile('untitled.sql', '')] : next
-        })
+        }, { historyTaskId: task.id, checkpointTaskId: task.id })
         // 删除后的文件若正被选中，回到剩余任务或本地列表，避免界面继续指向已删除的文件。
         const nextActive = filesRef.current.find(file => file.id === activeId)
         if (nextActive === undefined || nextActive.taskId === task.id) setActiveId('')
@@ -9693,6 +10092,10 @@ ${disable}`,
           const first = [...remaining].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
           if (first !== undefined) selectTask(first.id)
           else setActiveTaskId('')
+        }
+        if (!cleaned) {
+          deletedTaskIdsRef.current.delete(task.id)
+          await persistTasks(tasksRef.current.concat(task))
         }
       }
       const openNewTask = () => {
@@ -9785,69 +10188,88 @@ ${disable}`,
           try {
             const keys = Object.keys(window.localStorage).filter(key => key.startsWith(EXEC_RECOVERY_PREFIX))
             for (const key of keys) {
-              const jobId = key.slice(EXEC_RECOVERY_PREFIX.length)
-              const record = JSON.parse(window.localStorage.getItem(key) ?? 'null')
-              if (!record || !Array.isArray(record.batches) || !record.revisions) continue
-              const task = tasksRef.current.find(item => item.id === record.taskId)
-              const destination = executionDestination(connections.find(conn => conn.id === task?.targetId), task?.schema)
-              if (!destination || destination !== record.destination) {
-                writeExecutionRecovery(jobId, null)
-                continue
-              }
-              const liveJob = readJobState()
-              if (liveJob?.jobId === jobId && Date.now() - liveJob.heartbeat < 5000) continue
-              const outcomes = new Map()
-              let running = false
-              for (const batch of record.batches) {
-                const query = new URLSearchParams({ jobId, batchId: batch.id })
-                const response = await fetch('/api/hgdb-convert-studio/job-progress?' + query, { credentials: 'include' })
-                if (!response.ok) { running = true; break }
-                const value = await response.json()
-                if (value.running || !Array.isArray(value.started) || !Array.isArray(value.results)) { running = true; break }
-                for (const id of value.started) {
-                  const fileId = batch.drops?.[id] ?? id
-                  outcomes.set(fileId, { ...outcomes.get(fileId), execStatus: 'unknown', execAt: undefined, execNote: '' })
-                }
-                for (const result of value.results) {
-                  if (Object.hasOwn(batch.drops ?? {}, result.id)) {
-                    outcomes.set(batch.drops[result.id], {
-                      execStatus: result.ok ? 'deleted' : 'error', execChange: result.ok ? 'deleted' : result.statements > 0 ? 'partial-drop' : undefined,
-                      execAt: result.at ?? record.at, execNote: result.ok ? '' : describeExecError(result.error),
-                    })
-                    continue
-                  }
-                  const prior = outcomes.get(result.id)
-                  outcomes.set(result.id, {
-                    execStatus: result.ok ? 'ok' : 'error', execAt: result.at ?? record.at,
-                    execNote: result.ok ? '' : describeExecError(result.error),
-                    execErrorLine: !result.ok && Number.isInteger(result.line) && Number.isInteger(batch.lineOffsets?.[result.id])
-                      ? result.line + batch.lineOffsets[result.id] : undefined,
-                    execChange: prior?.execChange === 'deleted' ? (result.ok ? 'rebuilt' : 'deleted') : prior?.execChange,
-                  })
-                }
-              }
               if (disposed || executeJobIdRef.current) break
-              if (running) continue
-              commitFiles(list => {
-                let changed = false
-                const next = list.map(file => {
-                  const recovered = outcomes.get(file.id)
-                  if (!canRecoverExecution(file, record, recovered)) return file
-                  changed = true
-                  return { ...file, ...recovered, execBeforeLast: record.previous?.[file.id] ?? file.execBeforeLast,
-                    execAttemptAt: record.at, updatedAt: Date.now() }
+              try {
+                const jobId = key.slice(EXEC_RECOVERY_PREFIX.length)
+                /** @type {ExecutionRecovery | null} */
+                const record = JSON.parse(window.localStorage.getItem(key) ?? 'null')
+                if (!record || typeof record.taskId !== 'string' || !Number.isFinite(record.at)
+                  || typeof record.destination !== 'string' || !Array.isArray(record.batches)
+                  || !/^[\w-]+$/.test(jobId)
+                  || record.batches.some(batch => typeof batch?.id !== 'string' || batch.id.length > 150
+                    || !batch.id.startsWith(jobId + ':') || !/^\d+$/.test(batch.id.slice(jobId.length + 1)))
+                  || !record.revisions || typeof record.revisions !== 'object' || Array.isArray(record.revisions)
+                  || (record.run && (!Array.isArray(record.run.objects)
+                    || record.run.objects.some(item => typeof item?.id !== 'string')))) continue
+                const task = tasksRef.current.find(item => item.id === record.taskId)
+                const destination = executionDestination(connections.find(conn => conn.id === task?.targetId), task?.schema)
+                if (!destination || destination !== record.destination) continue
+                const liveJob = readJobState()
+                if (liveJob?.jobId === jobId && Date.now() - liveJob.heartbeat < 5000) continue
+                /** @type {Map<string, RecoveredExecution>} */
+                const outcomes = new Map()
+                let running = false
+                for (const batch of record.batches) {
+                  const query = new URLSearchParams({ jobId, batchId: batch.id })
+                  const response = await fetch('/api/hgdb-convert-studio/job-progress?' + query, { credentials: 'include' })
+                  if (!response.ok) { running = true; break }
+                  /** @type {unknown} */
+                  const value = await response.json()
+                  if (!isRecoveryBatchProgress(value, batch) || value.running) { running = true; break }
+                  if (value.journalIncomplete === true || value.journalWriteFailed === true) {
+                    const fileIds = new Set([...Object.values(batch.drops ?? {}), ...Object.keys(batch.lineOffsets ?? {})])
+                    for (const fileId of fileIds) {
+                      outcomes.set(fileId, { ...outcomes.get(fileId), execStatus: 'unknown', execAt: undefined, execNote: '' })
+                    }
+                  }
+                  for (const id of value.started) {
+                    const fileId = batch.drops?.[id] ?? id
+                    outcomes.set(fileId, { ...outcomes.get(fileId), execStatus: 'unknown', execAt: undefined, execNote: '' })
+                  }
+                  for (const result of value.results) {
+                    const dropFileId = Object.hasOwn(batch.drops ?? {}, result.id) ? batch.drops?.[result.id] : undefined
+                    if (dropFileId !== undefined) {
+                      outcomes.set(dropFileId, {
+                        execStatus: result.ok ? 'deleted' : 'error', execChange: result.ok ? 'deleted' : result.statements > 0 ? 'partial-drop' : undefined,
+                        execAt: result.at ?? record.at, execNote: result.ok ? '' : describeExecError(result.error),
+                      })
+                      continue
+                    }
+                    const prior = outcomes.get(result.id)
+                    const lineOffset = batch.lineOffsets?.[result.id]
+                    outcomes.set(result.id, {
+                      execStatus: result.ok ? 'ok' : 'error', execAt: result.at ?? record.at,
+                      execNote: result.ok ? '' : describeExecError(result.error),
+                      execErrorLine: !result.ok && typeof result.line === 'number' && Number.isInteger(result.line)
+                        && typeof lineOffset === 'number' && Number.isInteger(lineOffset) ? result.line + lineOffset : undefined,
+                      execChange: prior?.execChange === 'deleted' ? (result.ok ? 'rebuilt' : 'deleted') : prior?.execChange,
+                    })
+                  }
+                }
+                if (disposed || executeJobIdRef.current) break
+                if (running) continue
+                const written = commitFiles(list => {
+                  let changed = false
+                  const next = list.map(file => {
+                    const recovered = outcomes.get(file.id)
+                    if (!canRecoverExecution(file, record, recovered)) return file
+                    changed = true
+                    return { ...file, ...recovered, execBeforeLast: record.previous?.[file.id] ?? file.execBeforeLast,
+                      execAttemptAt: record.at, updatedAt: Date.now() }
+                  })
+                  return changed ? next : list
                 })
-                return changed ? next : list
-              })
-              await fileWritesRef.current
-              if (record.run && outcomes.size) {
-                const runs = await taskExecutionRuns(fileDatabaseRef.current, record.taskId, {
-                  ...record.run, stopped: true,
-                  objects: record.run.objects.map(item => ({ ...item, status: outcomes.get(item.id)?.execStatus ?? 'not-started' })),
-                })
-                if (!disposed && selectedTaskRef.current === record.taskId) setExecutionRuns(runs)
-              }
-              if (!unsavedFilesRef.current.size) writeExecutionRecovery(jobId, null)
+                await fileWritesRef.current
+                if (written === false || unsavedFilesRef.current.size || pendingLocalFilesRef.current.size) continue
+                if (record.run && outcomes.size) {
+                  const runs = await taskExecutionRuns(fileDatabaseRef.current, record.taskId, {
+                    ...record.run, stopped: true,
+                    objects: record.run.objects.map(item => ({ ...item, status: outcomes.get(item.id)?.execStatus ?? 'not-started' })),
+                  })
+                  if (!disposed && selectedTaskRef.current === record.taskId) setExecutionRuns(runs)
+                }
+                writeExecutionRecovery(jobId, null)
+              } catch { /* A damaged record or temporary failure must not block other jobs. */ }
             }
           } catch { /* Temporary storage and host failures are retried. */ }
           finally { checking = false }
@@ -9913,7 +10335,7 @@ ${disable}`,
         return text
       }
       const mergeReadObjects = (list, objects, context) => {
-        const { connId, taskId, sourceKey, sameLegacyScope } = context
+          const { connId, taskId, sourceKey, sameLegacyScope, confirmedTypes } = context
         const identity = (type, name) => JSON.stringify([type, name])
         const existing = new Map()
         for (const file of list) {
@@ -9935,8 +10357,8 @@ ${disable}`,
           const sameSource = old !== undefined && (old.sourceReadKey === sourceKey
             || (old.sourceReadKey === undefined && sameLegacyScope))
           if (sameSource && old.sql === sql) {
-            const unchanged = old.sourceReadKey === undefined
-              ? { ...old, sourceReadKey: sourceKey, sourceObjectName: object.name }
+            const unchanged = old.sourceReadKey === undefined || old.sourceObjectUnconfirmed
+              ? { ...old, sourceReadKey: sourceKey, sourceObjectName: object.name, sourceObjectUnconfirmed: undefined, updatedAt: Date.now() }
               : old
             if (unchanged !== old) replacements.set(old.id, unchanged)
             fetched.push(unchanged)
@@ -9952,7 +10374,11 @@ ${disable}`,
           else replacements.set(old.id, file)
           fetched.push(file)
         }
-        // A bounded DDL response cannot prove that missing objects were deleted.
+        for (const [key, file] of existing) {
+          if (!seen.has(key) && confirmedTypes?.includes(file.objType) && file.sourceReadKey === sourceKey && !file.sourceObjectUnconfirmed) {
+            replacements.set(file.id, { ...file, sourceObjectUnconfirmed: true, updatedAt: Date.now() })
+          }
+        }
         const next = replacements.size === 0 && additions.length === 0 ? list
           : prunePlaceholders([...list.map(file => replacements.get(file.id) ?? file), ...additions])
         return { next, fetched, replacements }
@@ -10005,8 +10431,10 @@ ${disable}`,
             const response = await fetch(`/api/hgdb-convert-studio/job-progress?jobId=${encodeURIComponent(readJobId)}`, { credentials: 'include' })
             if (!response.ok || operation.cancelled()) return
             const value = await response.json().catch(() => ({}))
-            if (!operation.cancelled() && value !== null && typeof value === 'object' && Number(value.total) > 0) {
-              if (offset === catalogOffset) updateJob({ done: offset + (Number(value.done) || 0), total: offset + Number(value.total) })
+            if (!operation.cancelled() && value !== null && typeof value === 'object'
+              && Number.isSafeInteger(value.total) && value.total > 0 && Number.isSafeInteger(value.done)
+              && value.done >= 0 && value.done <= value.total && Number.isSafeInteger(offset + value.total)) {
+              if (offset === catalogOffset) updateJob({ done: offset + value.done, total: offset + value.total })
             }
           } catch {
             /* 忽略单次轮询失败 */
@@ -10017,7 +10445,7 @@ ${disable}`,
           ? 'new'
           : previousTask.status
         if (taskId !== '') {
-          patchTask(taskId, { status: 'reading', updatedAt: Date.now() })
+          await patchTask(taskId, { status: 'reading', updatedAt: Date.now() })
         }
         try {
           const collected = []
@@ -10026,6 +10454,24 @@ ${disable}`,
           let fingerprint
           let catalogRestarted = false
           let verifyCatalog = false
+          const resetCatalog = () => {
+            fingerprint = undefined
+            verifyCatalog = false
+            catalogOffset = 0
+            collected.length = 0
+            keys.clear()
+            for (const phase of Object.keys(timings)) delete timings[phase]
+          }
+          let checkpointFailed = false
+          const reportCheckpointFailure = () => {
+            checkpointFailed = true
+            setStatus({ text: t('readCheckpointUnavailable'), kind: '' })
+          }
+          const saveCheckpoint = async (page) => {
+            if (checkpointFailed) return
+            try { await updateCheckpointPages(fileDatabaseRef.current, checkpointScope, page) }
+            catch { reportCheckpointFailure() }
+          }
           const append = (page) => {
             if (!Array.isArray(page.objects) || (page.pageSize !== undefined && page.objects.length !== page.pageSize)) {
               throw new Error(t('readIncompletePage'))
@@ -10040,12 +10486,27 @@ ${disable}`,
               if (Number.isFinite(ms)) timings[phase] = (timings[phase] ?? 0) + ms
             }
           }
-          const savedPages = await readCheckpointPages(fileDatabaseRef.current, checkpointScope)
-          for (const page of savedPages) {
-            if (page.offset !== catalogOffset || !page.fingerprint || (fingerprint && page.fingerprint !== fingerprint)) break
-            append(page)
-            fingerprint = page.fingerprint
-            catalogOffset = page.nextOffset
+          const savedPages = await readCheckpointPages(fileDatabaseRef.current, checkpointScope).catch(() => {
+            reportCheckpointFailure()
+            return []
+          })
+          try {
+            for (const page of savedPages) {
+              if (page?.offset !== catalogOffset || typeof page.fingerprint !== 'string' || !page.fingerprint
+                || (fingerprint && page.fingerprint !== fingerprint)
+                || !Number.isSafeInteger(page.nextOffset) || page.nextOffset <= catalogOffset
+                || !Array.isArray(page.objects) || page.nextOffset - catalogOffset !== page.objects.length
+                || page.objects.some(object => typeof object?.name !== 'string' || typeof object.type !== 'string' || typeof object.ddl !== 'string')) {
+                throw new Error(t('readCheckpointInvalid'))
+              }
+              append(page)
+              fingerprint = page.fingerprint
+              catalogOffset = page.nextOffset
+            }
+          } catch {
+            resetCatalog()
+            setStatus({ text: t('readCheckpointInvalid'), kind: '' })
+            await saveCheckpoint()
           }
           let response
           let value
@@ -10065,15 +10526,10 @@ ${disable}`,
             if (operation.cancelled()) throw new Error(t('jobReadStopped'))
             if (!response.ok || value.ok !== true) break
             if (fingerprint && value.fingerprint !== fingerprint) {
-              await updateCheckpointPages(fileDatabaseRef.current, checkpointScope)
+              await saveCheckpoint()
               if (catalogRestarted) throw new Error(t('readIncompletePage'))
               catalogRestarted = true
-              fingerprint = undefined
-              verifyCatalog = false
-              catalogOffset = 0
-              collected.length = 0
-              keys.clear()
-              for (const phase of Object.keys(timings)) delete timings[phase]
+              resetCatalog()
               setStatus({ text: t('readCatalogChanged'), kind: '' })
               continue
             }
@@ -10095,7 +10551,7 @@ ${disable}`,
             }
             if (!Number.isSafeInteger(value.nextOffset) || value.nextOffset <= catalogOffset) throw new Error(t('readObjectsInvalid'))
             fingerprint = value.fingerprint
-            if (fingerprint) await updateCheckpointPages(fileDatabaseRef.current, checkpointScope, {
+            if (fingerprint) await saveCheckpoint({
               offset: catalogOffset, nextOffset: value.nextOffset, fingerprint, objects: value.objects,
               pageSize: value.pageSize, timings: value.timings,
             })
@@ -10104,7 +10560,7 @@ ${disable}`,
           if (!response.ok || value.ok !== true) {
             const message = describeReadError(value.message || `HTTP ${response.status}`)
             if (taskId !== '') {
-              patchTask(taskId, {
+              await patchTask(taskId, {
                 status: previousStatus,
                 lastReadError: message,
                 objectCount: countTaskObjects(taskId),
@@ -10120,22 +10576,27 @@ ${disable}`,
           const previousSchema = previousTask?.schema?.trim() || connDefaultSchema
           const sameLegacyScope = previousTask?.sourceId === connId
             && (conn.kind === 'oracle' ? previousSchema.toUpperCase() : previousSchema) === scope
-          const { next, fetched, replacements } = mergeReadObjects(filesRef.current, value.objects, { connId, taskId, sourceKey, sameLegacyScope })
+          const confirmedTypes = value.nextOffset === -1 && value.fingerprint
+            && (verifyCatalog || value.pageSize === 0) ? types : undefined
+          const { next, fetched, replacements } = mergeReadObjects(filesRef.current, value.objects, { connId, taskId, sourceKey, sameLegacyScope, confirmedTypes })
           let cacheChanged = false
           for (const [id, file] of replacements) {
             if (id !== file.id && depsCacheRef.current.delete(id)) cacheChanged = true
           }
           if (cacheChanged) saveDepsCache(depsCacheRef.current)
-          commitFiles(next)
+          const filesWritten = commitFiles(next)
           await fileWritesRef.current
-          if (!unsavedFilesRef.current.size) await updateCheckpointPages(fileDatabaseRef.current, checkpointScope)
+          if (filesWritten === false || unsavedFilesRef.current.size || pendingLocalFilesRef.current.size) {
+            throw new Error(t('storageWriteFailed'))
+          }
+          await saveCheckpoint()
 
           if (fetched.length > 0 && selectedTaskRef.current === taskId) {
             setActiveId(current => replacements.get(current)?.id
               ?? (next.some(file => file.id === current && !isPlaceholderFile(file)) ? current : fetched[0].id))
           }
           const readMetrics = { at: Date.now(), objects: fetched.length, totalMs: Math.round(performance.now() - readStarted), timings: value.timings ?? {} }
-          if (taskId !== '') patchTask(taskId, {
+          if (taskId !== '') await patchTask(taskId, {
             status: 'ready',
             objectCount: countTaskObjects(taskId),
             lastReadAt: Date.now(),
@@ -10147,8 +10608,9 @@ ${disable}`,
           })
           const readText = taskId === '' ? t('readObjects', { count: fetched.length }) : t('taskReadDone', { count: fetched.length })
           const measuredRead = readText + formatJobTimings(value.timings)
-          setStatus({ text: measuredRead, kind: 'ok' })
-          const uncached = readDeps ? fetched.filter(file => !depsCacheRef.current.has(file.id)
+            + (checkpointFailed ? ' · ' + t('readCheckpointUnavailable') : '')
+          setStatus({ text: measuredRead, kind: checkpointFailed ? '' : 'ok' })
+          const uncached = readDeps ? fetched.filter(file => !cachedDependencies(file)
             && !depsPrefetchRef.current.has(file.id)) : []
           if (uncached.length > 0) {
             const depsStarted = performance.now()
@@ -10158,21 +10620,25 @@ ${disable}`,
               for (const file of uncached) depsPrefetchRef.current.delete(file.id)
             }
             pending.then(clearPending, clearPending)
-            pending.then(() => {
+            pending.then(async review => {
               const elapsed = Math.round(performance.now() - depsStarted)
               const task = tasksRef.current.find(item => item.id === taskId)
-              if (task?.lastReadMetrics?.at === readMetrics.at) patchTask(taskId, {
+              if (task?.lastReadMetrics?.at === readMetrics.at) await patchTask(taskId, {
                 lastReadMetrics: { ...readMetrics, totalMs: Math.round(performance.now() - readStarted), timings: { ...readMetrics.timings, deps: elapsed } },
               })
+              const names = review.slice(0, 5).join('、') + (review.length > 5 ? '…' : '')
               setStatus(current => current.text === measuredRead
-                ? { ...current, text: measuredRead + formatJobTimings({ deps: elapsed }) } : current)
+                ? { ...current, text: measuredRead + formatJobTimings({ deps: elapsed })
+                  + (review.length ? ' · ' + t('depsPrefetchReview', { count: review.length, names }) : ''),
+                  kind: review.length ? '' : current.kind }
+                : current)
             }, () => {})
           }
         } catch (error) {
           const cancelled = operation.cancelled()
           const message = cancelled ? '' : describeReadError(error && error.message ? error.message : String(error))
           if (taskId !== '') {
-            patchTask(taskId, {
+            await patchTask(taskId, {
               status: previousStatus,
               ...(cancelled ? {} : { lastReadError: message }),
               objectCount: countTaskObjects(taskId),
@@ -10221,7 +10687,7 @@ ${disable}`,
       const wizardBack = () => setWizard(current => (current === null
         ? current
         : { ...current, step: Math.max(0, current.step - 1), error: '' }))
-      const saveWizardTask = () => {
+      const saveWizardTask = async () => {
         if (wizard === null) return
         const key = wizardStepError(wizard, 0) || wizardStepError(wizard, 1)
         if (key !== '') {
@@ -10235,6 +10701,10 @@ ${disable}`,
           ? wizard.editingId
           : `task-${now}-${Math.random().toString(36).slice(2, 6)}`
         const previous = tasksRef.current.find(task => task.id === taskId)
+        if (editing && !sameTaskRecord(previous, wizard.originalTask)) {
+          wizardError('taskWriteConflict')
+          return
+        }
         const readTypesForTask = wizard.mode === 'source'
           ? wizard.readTypes
           : []
@@ -10276,9 +10746,11 @@ ${disable}`,
           || (previous.sqlDialect ?? '') !== task.sqlDialect
           || (previous.readTypes ?? []).join('|') !== task.readTypes.join('|')
         )
+        const nextTasks = editing
+          ? tasksRef.current.map(item => (item.id === taskId ? task : item))
+          : [task, ...tasksRef.current]
+        if (!await persistTasks(nextTasks)) return
         if (configChanged) resetTaskProgress(taskId)
-        if (editing) persistTasks(tasksRef.current.map(item => (item.id === taskId ? task : item)))
-        else persistTasks([task, ...tasksRef.current])
         setWizard(null)
         setActiveTaskId(taskId)
         setQuery('')
@@ -10635,6 +11107,51 @@ ${disable}`,
         } catch { setStatus({ text: t('backupExportFailed'), kind: 'error' }) }
       }
       const backupInputRef = React.useRef(null)
+      const persistImportedTasks = (restored) => {
+        const importedTasks = restored.map(item => item.task)
+        const importedFiles = restored.flatMap(item => item.imported)
+        const db = fileDatabaseRef.current
+        const save = async () => {
+          let nextFiles
+          let rollbackFiles
+          if (db) {
+            await writeFileDatabase(db, { put: importedFiles, remove: [] })
+            nextFiles = filesRef.current.concat(importedFiles)
+            rollbackFiles = () => writeFileDatabase(db, { put: [], remove: importedFiles.map(file => file.id) })
+          } else {
+            const { files, filesVersion } = readStoredState()
+            const pending = new Map(pendingLocalFilesRef.current)
+            const { next, written } = persistFiles(filesRef.current.concat(importedFiles))
+            if (written === false) {
+              pendingLocalFilesRef.current = pending
+              setFileSaveFailed(pending.size > 0)
+              return false
+            }
+            nextFiles = next
+            rollbackFiles = () => {
+              const raw = writeStoredState({ files, filesVersion })
+              if (typeof raw === 'string') storedRawRef.current = raw
+              pendingLocalFilesRef.current = pending
+              setFileSaveFailed(pending.size > 0)
+            }
+          }
+          const nextTasks = tasksRef.current.concat(importedTasks)
+          if (!await persistTasks(nextTasks)) {
+            await rollbackFiles()
+            return false
+          }
+          filesRef.current = nextFiles
+          setFiles(nextFiles)
+          if (db) {
+            try { window.localStorage.setItem(FILE_DB_SIGNAL, String(Date.now()) + Math.random()) } catch { /* Best effort. */ }
+          }
+          return true
+        }
+        if (!db) return save().catch(() => false)
+        const saved = fileWritesRef.current.then(save).catch(() => false)
+        fileWritesRef.current = saved.then(() => {})
+        return saved
+      }
       const importTaskBackup = async event => {
         const selected = event.currentTarget.files?.[0]
         event.currentTarget.value = ''
@@ -10682,11 +11199,16 @@ ${disable}`,
               compatMode: taskCompatMode(backup.task),
               sqlDialect: ['mysql', 'sqlserver'].includes(backup.task.sqlDialect) ? backup.task.sqlDialect : 'oracle',
               objectCount: backup.files.length, createdAt: now, updatedAt: now,
+              lastReadMetrics: restoreTaskMetrics(backup.task.lastReadMetrics),
+              lastExecMetrics: restoreTaskMetrics(backup.task.lastExecMetrics),
             }
             const imported = backup.files.map(file => ({
               ...makeFile(file.name, file.sql, 'manual', '', id),
               objType: typeof file.objType === 'string' ? file.objType : '',
               result: file.result,
+              aiConverted: typeof file.aiConverted === 'boolean' ? file.aiConverted : undefined,
+              conversionRoute: backupConversionRoute(file.conversionRoute),
+              sourceObjectUnconfirmed: file.sourceObjectUnconfirmed === true ? true : undefined,
               manualResult: file.manualResult === true,
               manualBaseSql: file.manualResult === true && typeof file.manualBaseSql === 'string' ? file.manualBaseSql : undefined,
               note: typeof file.note === 'string' ? file.note : '',
@@ -10703,8 +11225,10 @@ ${disable}`,
             }))
             return { task, imported }
           })
-          persistTasks([...tasksRef.current, ...restored.map(item => item.task)])
-          commitFiles(list => list.concat(restored.flatMap(item => item.imported)))
+          if (!await persistImportedTasks(restored)) {
+            setStatus({ text: t('taskRestoreWriteFailed'), kind: 'error' })
+            return
+          }
           setStatus({ text: t('taskRestoreDone'), kind: 'ok' })
           if (!collection) openTask(restored[0].task)
         } catch {
@@ -10735,6 +11259,7 @@ ${disable}`,
         : status === 'error' ? t('reportExecFail')
           : status === 'unknown' ? t('execMarkUnknown') : status === 'deleted' ? t('execMarkDeleted') : t('execMarkNotStarted')
       const reportConversionLabel = file => {
+        if (file.sourceObjectUnconfirmed) return t('sourceObjectUnconfirmed')
         const state = workbenchFileState(file).conversion
         const label = t({ stale: 'reconvertState', manual: 'manualSqlState', ok: 'reportOk', error: 'reportFail' }[state] ?? 'reportNotConverted')
         return state === 'stale' && file.manualResult ? label + ' · ' + t('manualSqlState') : label
@@ -10756,6 +11281,8 @@ ${disable}`,
         return route ? [route.engine, route.target].join(' → ') : ''
       }
       const buildReportMarkdown = () => {
+        const row = cells => '| ' + cells.map(value => String(value ?? '')
+          .replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/\\/g, '\\\\').replace(/\|/g, '\\|')).join(' | ') + ' |'
         const summary = reportSummaryOf()
         const taskName = activeTask === undefined ? t('reportUntitledTask') : activeTask.name
         const sourceConn = connections.find(conn => conn.id === (activeTask === undefined ? '' : activeTask.sourceId))
@@ -10777,7 +11304,7 @@ ${disable}`,
           value: (activeTask === undefined ? '' : activeTask.schema) || t('reportSchemaDefault'),
         }))
         lines.push(t('reportCompatLine', {
-          value: t(COMPAT_MODE_KEYS[activeTask === undefined ? 'postgresql' : taskCompatMode(activeTask)]),
+          value: t(COMPAT_MODE_KEYS[resultDialect]),
         }))
         lines.push('')
         lines.push(t('reportOverview'))
@@ -10809,7 +11336,8 @@ ${disable}`,
             ? file.applied.reduce((sum, item) => sum + (Number(item.count) || 0), 0)
             : 0
           const risks = Array.isArray(file.warnings) ? file.warnings.length : 0
-          lines.push(`| ${file.name} | ${file.objType || t('reportCellNone')} | ${convState} | ${ruleCount} | ${risks} | ${execState} | ${reportPreviousLabel(file)} | ${reportRouteOf(file)} | ${deploymentLabel(file).replace(/\|/g, '\\|')} |`)
+          lines.push(row([file.name, file.objType || t('reportCellNone'), convState, ruleCount, risks,
+            execState, reportPreviousLabel(file), reportRouteOf(file), deploymentLabel(file)]))
         }
         lines.push('')
         const ruleRows = summary.list.filter(file => Array.isArray(file.applied) && file.applied.length > 0)
@@ -10820,7 +11348,7 @@ ${disable}`,
           lines.push('| --- | --- | --- |')
           for (const file of ruleRows) {
             for (const item of file.applied) {
-              lines.push(`| ${file.name} | ${ruleInfo(item.id, lang).label} | ${item.count} |`)
+              lines.push(row([file.name, ruleInfo(item.id, lang).label, item.count]))
             }
           }
           lines.push('')
@@ -10833,7 +11361,7 @@ ${disable}`,
           lines.push('| --- | --- | --- |')
           for (const file of riskRows) {
             for (const id of file.warnings) {
-              lines.push(`| ${file.name} | ${ruleInfo(id, lang).label} | 1 |`)
+              lines.push(row([file.name, ruleInfo(id, lang).label, 1]))
             }
           }
           lines.push('')
@@ -10891,7 +11419,11 @@ ${disable}`,
       }
       const buildReportCsv = () => {
         const { head, rows } = reportTable()
-        const escape = value => `"${String(value ?? '').replace(/"/g, '""')}"`
+        const escape = value => {
+          const text = String(value ?? '')
+          const asText = typeof value === 'string' && /^(?:[\t\r\n]|\s*[=+\-@＝＋－＠])/u.test(text)
+          return `"${asText ? "'" : ''}${text.replace(/"/g, '""')}"`
+        }
         return '\ufeff' + [head, ...rows].map(row => row.map(escape).join(',')).join('\r\n')
       }
       const buildReportHtml = () => {
@@ -10932,7 +11464,10 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         setStatus({ text: t('reportDone', { name }), kind: 'ok' })
       }
       const exportMigration = (phase) => {
-        const candidates = taskReportFiles().filter(canExecuteResult)
+        const files = taskReportFiles()
+        const candidates = files.filter(canExecuteResult)
+        const skipped = files.filter(file => !canExecuteResult(file))
+        const skippedSummary = skipped.length ? t('migrationSkipped', { count: skipped.length }) : ''
         const splits = new Map(candidates.map(file => {
           const split = splitMigrationSql(file.result, resultDialect)
           const drops = [...split.drops].reverse()
@@ -10942,19 +11477,30 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         const order = planDependencyOrder(candidates, file => [
           ...dependencyRefsOf(file.result).map(item => item.name),
           ...(resultDialect === 'postgresql' ? pgTriggerBindings(file.result).flatMap(item => [item.table, item.routine]) : []),
-          ...(depsCacheRef.current.get(file.id)?.items.map(item => item.name) ?? []),
+          ...(cachedDependencies(file)?.items.map(item => item.name) ?? []),
         ], cycle => { dependencyIssue ||= t('execDependencyCycle') + ' · ' + cycle.map(file => file.name).join(' → ') },
         (file, dependency) => { dependencyIssue ||= t('execDependencyAmbiguous') + ' · ' + file.name + ' → ' + dependency })
         const unsafeFile = candidates.find(file => splits.get(file.id).unsafe)
         const issue = [dependencyIssue, unsafeFile ? t('execPreflightDrop') + ' · ' + unsafeFile.name : ''].filter(Boolean).join(' · ')
         if (!candidates.length || (issue && phase !== 'impact')) {
-          setStatus({ text: candidates.length ? t('migrationExportBlocked') + ' · ' + issue : t('needInput'), kind: 'error' })
+          const message = candidates.length ? t('migrationExportBlocked') + ' · ' + issue : t('execNoSql')
+          setStatus({ text: [message, skippedSummary].filter(Boolean).join(' · '), kind: 'error' })
           return
         }
         const prefix = phase === 'impact' ? '' : '-- '
         const label = t({ drop: 'migrationDrop', create: 'migrationCreate', impact: 'migrationImpact' }[phase])
         const safe = value => String(value).replace(/[\r\n\u2028\u2029]/g, ' ')
         const lines = [prefix + label, prefix + t('reportSchema') + ' ' + safe(schema || t('reportSchemaDefault'))]
+        if (skipped.length) {
+          lines.push(prefix + safe(skippedSummary))
+          for (const file of skipped) {
+            const reason = file.sourceObjectUnconfirmed ? 'sourceObjectUnconfirmed'
+              : file.requiresReconversion ? 'migrationStaleResult'
+              : file.status === 'error' ? 'migrationFailedResult'
+              : !file.result.trim() ? 'execNoSql' : resultDialectUnknown(file) ? 'execDialectUnknown' : 'execDialectChanged'
+            lines.push(prefix + safe(file.name) + ' · ' + safe(t(reason)))
+          }
+        }
         if (phase === 'impact') {
           const drops = order.flatMap(file => {
             const split = splits.get(file.id)
@@ -10972,7 +11518,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         const name = safe(activeTask.name).replace(/[\\/:*?"<>|]/g, '_') + '-' + phase + (phase === 'impact' ? '.txt' : '.sql')
         saveBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' }), name)
-        setStatus({ text: t('reportDone', { name }), kind: 'ok' })
+        setStatus({ text: [t('reportDone', { name }), skippedSummary].filter(Boolean).join(' · '), kind: skipped.length ? '' : 'ok' })
       }
 
       const exportFiles = (list, field = 'result') => {
@@ -10980,30 +11526,42 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         const extension = source ? '.sql' : '.converted.sql'
         const ready = list.filter(file => file[field].trim() !== '')
         if (ready.length === 0) return
+        const exportName = (file) => {
+          const stem = file.name.replace(/\.sql$/i, '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+            .trim().replace(/^\.+|[. ]+$/g, '') || 'query'
+          const reserved = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(stem)
+          return (reserved ? '_' : '') + stem + extension
+        }
         if (ready.length === 1) {
           const file = ready[0]
           saveBlob(
             new Blob([file[field]], { type: 'text/plain;charset=utf-8' }),
-            `${file.name.replace(/\.sql$/i, '')}${extension}`,
+            exportName(file),
           )
           return
         }
         const taken = new Set()
         const entries = ready.map((file) => {
-          const base = `${file.name.replace(/\.sql$/i, '') || 'query'}${extension}`
+          const base = exportName(file)
           let name = base
           let suffix = 2
-          while (taken.has(name)) {
+          while (taken.has(name.toLowerCase())) {
             name = base.replace(/\.sql$/i, `-${suffix}.sql`)
             suffix += 1
           }
-          taken.add(name)
+          taken.add(name.toLowerCase())
           return { name, text: file[field] }
         })
         const taskName = activeTask === undefined || typeof activeTask.name !== 'string' ? '' : activeTask.name.trim()
         const zipBase = taskName === '' ? (source ? 'source' : 'converted') : taskName + (source ? '-source' : '')
         const zipName = `${zipBase.replace(/[\\/:*?"<>|]/g, '_')}.zip`
-        saveBlob(buildZipBlob(entries), zipName)
+        try {
+          saveBlob(buildZipBlob(entries), zipName)
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error
+          setStatus({ text: t('zipExportTooLarge'), kind: 'error' })
+          return
+        }
         setStatus({ text: t('exportZipDone', { count: entries.length, name: zipName }), kind: 'ok' })
       }
       /**
@@ -11088,17 +11646,27 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         })
         let ok = 0
         let failed = 0
-        const CHUNK = 8
+        let changed = 0
+        const MAX_BATCH = 8
+        const CONVERSION_BUDGET_MS = 12
         try {
-          for (let index = 0; index < targets.length; index += CHUNK) {
-            const slice = targets.slice(index, index + CHUNK)
-            setBusy({ fileId: slice[0].id, seconds: Math.round((Date.now() - startedAll) / 1000) })
-            updateJob({ done: ok + failed })
+          for (let index = 0; index < targets.length;) {
+            setBusy({ fileId: targets[index].id, seconds: Math.round((Date.now() - startedAll) / 1000) })
             // 让出一帧：让上面的忙碌动画先画出来，再继续算。
             await new Promise(resolve => setTimeout(resolve, 0))
             if (operation.cancelled()) return
             const patches = new Map()
-            for (const file of slice) {
+            const sourceById = new Map()
+            const currentById = new Map(filesRef.current.map(file => [file.id, file]))
+            const deadline = performance.now() + CONVERSION_BUDGET_MS
+            const limit = Math.min(index + MAX_BATCH, targets.length)
+            do {
+              const file = targets[index++]
+              sourceById.set(file.id, file.sql)
+              if (currentById.get(file.id)?.sql !== file.sql) {
+                changed += 1
+                continue
+              }
               const startedAt = Date.now()
               try {
                 if (fileEngine(file) === 'sqlserver') {
@@ -11155,11 +11723,11 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 })
                 failed += 1
               }
-            }
-            commitFiles(current => current.map(file => (patches.has(file.id)
-              ? applyConversionResult(file, patches.get(file.id))
+            } while (index < limit && performance.now() < deadline)
+            if (patches.size) commitFiles(current => current.map(file => (patches.has(file.id)
+              ? applyConversionResult(file, { ...patches.get(file.id), expectedSource: sourceById.get(file.id) })
               : file)))
-            updateJob({ done: ok + failed })
+            updateJob({ done: ok + failed + changed })
           }
         } finally {
           setBusy(null)
@@ -11167,8 +11735,9 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         setStatus({
           text: (failed === 0 ? t('convertDone') : `${t('convertDone')} \u00b7 ${failed} ${t('needsReview')}`)
+            + (changed ? ' · ' + t('localConversionSourceChanged', { count: changed }) : '')
             + (manualCount && !previewManual ? ' · ' + t('manualProtected', { count: manualCount }) : ''),
-          kind: failed === 0 ? 'ok' : 'error',
+          kind: failed === 0 && changed === 0 ? 'ok' : 'error',
         })
       }
       const convertActive = () => convertFiles([active], true)
@@ -11187,7 +11756,8 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
       ]
       const exportActive = () => exportFiles([active])
       const exportAll = () => exportFiles(visible)
-      const canExecuteResult = (file) => !file.requiresReconversion && file.status !== 'error' && file.result.trim() !== ''
+      const hasExecutableSql = (file) => !file.sourceObjectUnconfirmed && !file.requiresReconversion && file.status !== 'error' && file.result.trim() !== ''
+      const canExecuteResult = (file) => hasExecutableSql(file) && !resultDialectUnknown(file) && !resultDialectMismatch(file, resultDialect)
         && (conversionTarget !== 'mysql' || file.aiConverted === true || !file.warnings?.includes('mysql.foundRows'))
         && (conversionCompat || conversionTarget === 'mysql' || file.aiConverted === true || file.manualResult === true || !file.warnings?.includes('needsAgent'))
       const editResultSql = async () => {
@@ -11195,13 +11765,25 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         const original = active
         const revised = await askConfirm({ title: t('editResultSql'), tone: 'normal',
           confirmLabel: t('save'), sql: original.result })
-        if (typeof revised !== 'string' || (revised === original.result && !original.requiresReconversion) || jobRef.current !== null
-          || filesRef.current.find(file => file.id === original.id)?.result !== original.result) return
-        saveFileConversion(original.id, {
+        if (typeof revised !== 'string' || jobRef.current !== null) return
+        const current = filesRef.current.find(file => file.id === original.id)
+        if (!current || current.sql !== original.sql || current.result !== original.result
+          || current.requiresReconversion !== original.requiresReconversion) {
+          setStatus({ text: t('manualSqlEditStale'), kind: 'error' })
+          return
+        }
+        if (revised === original.result && !original.requiresReconversion && !resultDialectUnknown(original)) return
+        const written = saveFileConversion(original.id, {
+          expectedSource: original.sql,
           result: revised, status: 'ok', manualResult: true, manualBaseSql: original.manualBaseSql ?? original.result,
           applied: [], warnings: [], note: '', convertedAt: Date.now(), updatedAt: Date.now(),
           execErrorLine: undefined, execCauseId: undefined,
         })
+        await fileWritesRef.current
+        if (written === false || unsavedFilesRef.current.has(original.id) || pendingLocalFilesRef.current.has(original.id)) {
+          setStatus({ text: t('storageWriteFailed'), kind: 'error' })
+          return
+        }
         setPaneTab('diff')
         setStatus({ text: t('manualSqlSaved'), kind: 'ok' })
       }
@@ -11228,7 +11810,18 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           setStatus({ text: t('execMissing'), kind: 'error' })
           return
         }
-        const targets = list.filter(canExecuteResult)
+        const destination = executionDestination(conn, schema)
+        const targets = list.filter(hasExecutableSql)
+        const unknown = targets.find(resultDialectUnknown)
+        if (unknown) {
+          setStatus({ text: `${unknown.name} · ${t('execDialectUnknown')}`, kind: 'error' })
+          return
+        }
+        const mismatched = targets.find(file => resultDialectMismatch(file, compatModeForKind(conn.kind)))
+        if (mismatched) {
+          setStatus({ text: `${mismatched.name} · ${t('execDialectChanged')}`, kind: 'error' })
+          return
+        }
         const scopeSummary = t('executionScopeSummary', { scope: executionScopeLabel(scope), count: targets.length })
         const executionBefore = new Map(targets.map(file => [file.id, { status: file.execStatus, at: file.execAt }]))
         const autonomousFile = compatModeForKind(conn.kind) === 'postgresql' && targets.find(file =>
@@ -11243,7 +11836,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         // 依赖顺序：被依赖的对象先建；DROP 阶段反过来（依赖方先删），避免级联删除丢对象
         const depsOfFile = (file) => {
-          const cached = depsCacheRef.current.get(file.id)
+          const cached = cachedDependencies(file)
           const declared = dependencyRefsOf(file.result).map(item => item.name)
           if (resultDialect === 'postgresql') {
             for (const binding of pgTriggerBindings(file.result)) declared.push(binding.table, binding.routine)
@@ -11344,8 +11937,28 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             if (!accepted) return
           }
         }
-        if (confirmResolveRef.current !== null || jobRef.current !== null || selectedTaskRef.current !== activeTaskId
-          || targets.some(file => filesRef.current.find(item => item.id === file.id)?.result !== file.result)) return
+        if (confirmResolveRef.current !== null || jobRef.current !== null || selectedTaskRef.current !== activeTaskId) return
+        const currentFiles = new Map(filesRef.current.map(file => [file.id, file]))
+        if (targets.some(file => currentFiles.get(file.id)?.sourceObjectUnconfirmed)) {
+          setStatus({ text: t('sourceObjectUnconfirmed'), kind: 'error' })
+          return
+        }
+        if (targets.some(file => currentFiles.get(file.id)?.result !== file.result)) return
+        if (targets.some(file => resultDialectUnknown(currentFiles.get(file.id)))) {
+          setStatus({ text: t('execDialectUnknown'), kind: 'error' })
+          return
+        }
+        if (targets.some(file => resultDialectMismatch(currentFiles.get(file.id), compatModeForKind(conn.kind)))) {
+          setStatus({ text: t('execDialectChanged'), kind: 'error' })
+          return
+        }
+        const currentTarget = executionTargetRef.current
+        const currentConn = currentTarget.connections.find(item => item.id === currentTarget.targetConnId)
+        if (executionDestination(currentConn, currentTarget.schema) !== destination
+          || (currentConn?.password ?? '') !== (conn.password ?? '')) {
+          setStatus({ text: t('execDestinationChanged'), kind: 'error' })
+          return
+        }
         const orderedDrops = targets.length > 1 || targets.some(file => dropPreambleOf(file.result).drops.length)
         const execSqlById = new Map()
         const dropById = new Map()
@@ -11388,7 +12001,8 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           engines: [...new Set(targets.map(file => fileEngine(file)))],
           drop: dropStatements, cascade: dropCascade, objects: targets.map(file => ({ id: file.id, name: file.name })),
         }
-        const recovery = { taskId: activeTaskId, at: runDefinition.at, destination: executionDestination(conn, schema), run: runDefinition,
+        /** @type {ExecutionRecovery} */
+        const recovery = { taskId: activeTaskId, at: runDefinition.at, destination, run: runDefinition,
           previous: Object.fromEntries([...executionBefore].filter(([, value]) => ['ok', 'error', 'unknown'].includes(value.status))),
           revisions: Object.fromEntries(
           targets.map(file => [file.id, executionRevision(file)])), batches: [] }
@@ -11414,9 +12028,8 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         finishExecutionHistoryRef.current = finishHistory
         executeJobIdRef.current = executeJobId
-        const startedStamp = Date.now()
-        const cancelRequested = () => cancelRef.current || readJobCancelStamp() >= startedStamp
-        beginJob('execute', { taskId: activeTaskId, total: targets.length, label: conn.name, jobId: executeJobId })
+        const executionJob = beginJob('execute', { taskId: activeTaskId, total: targets.length, label: conn.name, jobId: executeJobId })
+        const cancelRequested = () => cancelRef.current || jobCancelRequested(executionJob)
         let ok = 0
         let failed = 0
         let executed = 0
@@ -11456,6 +12069,11 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         let batchNumber = 0
         let recoveryIncomplete = false
+        let recoveryWriteFailed = false
+        const reportRecoveryWriteFailure = () => {
+          recoveryWriteFailed = true
+          setStatus({ text: t('executionRecoveryWriteFailed'), kind: 'error' })
+        }
         let dropBatches = 0
         let dropFailure = ''
         let retries = 0
@@ -11467,23 +12085,26 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             timings[key] = (timings[key] ?? 0) + ms
           }
         }
-        const runChunk = async (chunk, drops = [], reportProgress = false) => {
-          if (batchAvailable === false) {
-            await runSqlEntries(drops)
-            const outcomes = []
-            for (const file of chunk) {
-              setExecFileId(file.id)
-              markRunning([file])
-              outcomes.push(await runOneFile(file))
-            }
-            return outcomes
+        const runLegacyChunk = async (chunk, drops) => {
+          if (dropFailure || cancelRequested()) return []
+          await runSqlEntries(drops)
+          const outcomes = []
+          for (const file of chunk) {
+            if (dropFailure || cancelRequested()) break
+            setExecFileId(file.id)
+            markRunning([file])
+            outcomes.push(await runOneFile(file))
           }
+          return outcomes
+        }
+        const runChunk = async (chunk, drops = [], reportProgress = false) => {
+          if (batchAvailable === false) return runLegacyChunk(chunk, drops)
           const controller = typeof AbortController === 'function' ? new AbortController() : null
           executeAbortRef.current = controller
           const batchId = executeJobId + ':' + ++batchNumber
           recovery.batches.push({ id: batchId, drops: Object.fromEntries(drops.map(entry => [entry.id, entry.fileId])),
             lineOffsets: Object.fromEntries(chunk.map(file => [file.id, lineOffsets.get(file.id)])) })
-          writeExecutionRecovery(executeJobId, recovery)
+          if (!writeExecutionRecovery(executeJobId, recovery)) reportRecoveryWriteFailure()
           const ids = new Set(chunk.map(file => file.id))
           const dropIds = new Map(drops.map(entry => [entry.id, entry.fileId]))
           const seenStarts = new Set()
@@ -11492,8 +12113,10 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             try {
               const response = await fetch(`/api/hgdb-convert-studio/job-progress?jobId=${encodeURIComponent(executeJobId)}&batchId=${encodeURIComponent(batchId)}`, { credentials: 'include' })
               if (!response.ok) return
+              /** @type {import('./contracts.js').BatchProgress} */
               const value = await response.json()
               if (!accept() || !Array.isArray(value.results)) return
+              if (value.journalWriteFailed === true && !recoveryWriteFailed) reportRecoveryWriteFailure()
               const patches = new Map()
               for (const id of Array.isArray(value.started) ? value.started : []) {
                 if (seenStarts.has(id)) continue
@@ -11535,7 +12158,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
               headers: { 'content-type': 'application/json' },
               credentials: 'include',
               signal: controller === null ? undefined : controller.signal,
-              body: JSON.stringify({
+              body: JSON.stringify(/** @satisfies {import('./contracts.js').SqlBatchRequest} */ ({
                 kind: conn.kind,
                 host: conn.host,
                 port: Number(conn.port),
@@ -11546,22 +12169,18 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 jobId: executeJobId,
                 batchId,
                 items: [...drops, ...chunk.map(file => ({ id: file.id, sql: execSqlFor(file) }))],
-              }),
+              })),
             })
-            // Host 还是旧版本（没有批量路由）：退回逐个执行，功能不受影响，只是慢一些。
+            // 旧 Host 没有批量路由，后续直接逐条执行。
             if (response.status === 404) {
-              await runSqlEntries(drops)
               batchAvailable = false
-              const outcomes = []
-              for (const file of chunk) {
-                if (cancelRequested()) break
-                setExecFileId(file.id)
-                markRunning([file])
-              outcomes.push(await runOneFile(file))
-              }
-              return outcomes
+              recovery.batches = recovery.batches.filter(batch => batch.id !== batchId)
+              if (!writeExecutionRecovery(executeJobId, recovery)) reportRecoveryWriteFailure()
+              return runLegacyChunk(chunk, drops)
             }
+            /** @type {Partial<import('./contracts.js').SqlBatchResponse>} */
             const value = await response.json().catch(() => ({}))
+            if (value.journalWriteFailed === true && !recoveryWriteFailed) reportRecoveryWriteFailure()
             if (!Array.isArray(value.results) && (response.ok || response.status >= 500)) {
               recoveryIncomplete = true
               return chunk.map(() => ({ pendingRecovery: true }))
@@ -11611,18 +12230,17 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             if (collectExecutionRef.current === collect) collectExecutionRef.current = null
           }
         }
-        /** 只跑 SQL、不更新对象执行状态（用于“先批量删”阶段）。 */
+        /** 旧 Host 的 DROP 阶段按依赖顺序逐条执行。 */
         const runSqlEntries = async (entries) => {
           if (entries.length === 0) return
           dropBatches += 1
-          const controller = typeof AbortController === 'function' ? new AbortController() : null
-          executeAbortRef.current = controller
-          try {
-            const response = await fetch('/api/hgdb-convert-studio/execute-batch', {
+          for (const entry of entries) {
+            if (dropFailure || cancelRequested()) break
+            markRunning([{ id: entry.fileId }])
+            const reply = await fetch('/api/hgdb-convert-studio/execute', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               credentials: 'include',
-              signal: controller === null ? undefined : controller.signal,
               body: JSON.stringify({
                 kind: conn.kind,
                 host: conn.host,
@@ -11630,44 +12248,17 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 database: conn.database,
                 user: conn.user,
                 password: conn.password ?? '',
-                schema: schema.trim(),
                 jobId: executeJobId,
-                items: entries,
+                sql: `${schemaPrefix}${entry.sql}`,
               }),
-            })
-            if (response.status === 404) {
-              // 旧 Host：逐个执行删除语句
-              for (const entry of entries) {
-                if (cancelRequested()) break
-                markRunning([{ id: entry.fileId }])
-                const reply = await fetch('/api/hgdb-convert-studio/execute', {
-                  method: 'POST',
-                  headers: { 'content-type': 'application/json' },
-                  credentials: 'include',
-                  body: JSON.stringify({
-                    kind: conn.kind,
-                    host: conn.host,
-                    port: Number(conn.port),
-                    database: conn.database,
-                    user: conn.user,
-                    password: conn.password ?? '',
-                    jobId: executeJobId,
-                    sql: `${schemaPrefix}${entry.sql}`,
-                  }),
-                }).catch(() => null)
-                const result = await reply?.json().catch(() => null)
-                if (!reply?.ok || result?.ok !== true) {
-                  dropFailure = describeExecError(result?.output || result?.message)
-                  saveOutcomes(new Map([[entry.fileId, { execStatus: 'error', execNote: dropFailure, execAt: Date.now() }]]))
-                  break
-                }
-                saveOutcomes(new Map([[entry.fileId, { execStatus: 'deleted', execChange: 'deleted', execNote: '', execAt: Date.now() }]]))
-              }
-            } else {
-              collectTimings(await response.json().catch(() => ({})), false)
+            }).catch(() => null)
+            const result = await reply?.json().catch(() => null)
+            if (!reply?.ok || result?.ok !== true) {
+              dropFailure = describeExecError(result?.output || result?.message)
+              saveOutcomes(new Map([[entry.fileId, { execStatus: 'error', execNote: dropFailure, execAt: Date.now() }]]))
+              break
             }
-          } catch {
-            dropFailure = t('execDropFailed')
+            saveOutcomes(new Map([[entry.fileId, { execStatus: 'deleted', execChange: 'deleted', execNote: '', execAt: Date.now() }]]))
           }
         }
         const saveOutcomes = (patches) => {
@@ -11836,7 +12427,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         if (!stopped && !recoveryIncomplete) {
           await fileWritesRef.current
-          if (!unsavedFilesRef.current.size) writeExecutionRecovery(executeJobId, null)
+          if (!unsavedFilesRef.current.size && !pendingLocalFilesRef.current.size) writeExecutionRecovery(executeJobId, null)
           if (runId !== executeRunRef.current) return
         }
         if (stopped || dropFailure) clearInterruptedExecution(activeTaskId)
@@ -11847,7 +12438,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         const totalMs = Math.round(performance.now() - executeStarted)
         const executionTimings = { preflight: preflightMs, ...timings }
-        patchTask(activeTaskId, { lastExecMetrics: {
+        await patchTask(activeTaskId, { lastExecMetrics: {
           at: Date.now(), objects: executed, totalMs,
           batches: batchNumber + dropBatches, retries, timings: executionTimings,
         } })
@@ -11858,7 +12449,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         setExecFileId('')
         endJob()
         const firstError = errorsByFile.values().next().value ?? ''
-        setStatus(dropFailure && !stopped
+        const outcomeStatus = dropFailure && !stopped
           ? { text: t('execDropFailed') + ' · ' + dropFailure, kind: 'error' }
           : recoveryIncomplete && !stopped
           ? { text: t('execMarkUnknown'), kind: 'error' }
@@ -11867,7 +12458,61 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           : {
             text: `${t('execDone')} ${ok} / ${failed}${formatJobTimings({ total: totalMs, ...executionTimings })}${firstError === '' ? '' : ` \u00b7 ${firstError}`}`,
             kind: failed > 0 ? 'error' : 'ok',
+          }
+        setStatus(recoveryWriteFailed
+          ? { text: outcomeStatus.text + ' · ' + t('executionRecoveryWriteFailed'), kind: 'error' }
+          : outcomeStatus)
+      }
+
+      const finishOnlineConversion = async (active, conversion, operation, outcome) => {
+        const fileId = active.id
+        const sourceStillCurrent = () => {
+          if (operation.cancelled()) return false
+          if (filesRef.current.find(file => file.id === fileId)?.sql === conversion.sourceSql) return true
+          setStatus({ text: t('conversionSourceChanged'), kind: 'error' })
+          return false
+        }
+        if (!sourceStillCurrent()) return
+        if (outcome?.ok) {
+          const converted = onlineConversionResult(outcome.text, {
+            compat: conversion.engine === 'mysql' ? false : conversion.dialect === 'oracle',
+            sourceSql: conversion.sourceSql,
+            autonomousMessage: t('pgAutonomousUnsupported'),
+            packageMessage: t('pgPackageNeedsRewrite'),
+            drop: conversion.drop,
+            cascade: conversion.cascade,
+            target: conversion.dialect === 'mysql' ? 'mysql' : 'pg',
           })
+          const patch = {
+            result: converted.text,
+            status: 'ok',
+            note: '',
+            aiConverted: true,
+            applied: [],
+            warnings: (conversion.engine === 'mysql' ? MYSQL_WARNINGS : LOCAL_WARNINGS)
+              .filter(warning => warning.pattern !== null && warning.pattern.test(converted.text))
+              .map(warning => warning.id),
+            durationMs: Date.now() - conversion.startedAt,
+            convertedAt: Date.now(),
+            updatedAt: Date.now(),
+          }
+          if (!await confirmManualReplacement(active, patch.result) || !sourceStillCurrent()) return
+          saveFileConversion(fileId, { ...patch, expectedSource: conversion.sourceSql, conversionRoute: { engine: conversion.engine, target: conversion.dialect, schema: conversion.schema }, replaceManual: active.manualResult === true })
+          setStatus({ text: converted.keptSource ? t('onlineCompatKept') : t('convertDone'), kind: 'ok' })
+          return
+        }
+        const failPatch = {
+          result: '',
+          status: 'error',
+          note: (outcome && outcome.message) || t('convertFailed'),
+          applied: [],
+          warnings: [],
+          durationMs: Date.now() - conversion.startedAt,
+          convertedAt: Date.now(),
+          updatedAt: Date.now(),
+        }
+        saveFileConversion(fileId, { ...failPatch, expectedSource: conversion.sourceSql })
+        setStatus({ text: (outcome && outcome.message) || t('convertFailed'), kind: 'error' })
       }
 
       const deepConvert = () => {
@@ -11889,52 +12534,20 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         const operation = startInterruptibleJob('convert', { taskId: activeTaskId, total: 1, label: active.name })
         const engineOfActive = fileEngine(active)
         const prompt = buildSinglePrompt({ sql: active.sql, objectType: 'auto', schema, compat: conversionCompat, engine: engineOfActive, drop: dropStatements, target: conversionTarget })
-        operation.wait(convert(prompt, workspaceId, fileId, operation.signal)).then(async (outcome) => {
+        const conversion = {
+          sourceSql: active.sql, engine: engineOfActive, dialect: resultDialect, schema: schema.trim(),
+          drop: dropStatements, cascade: dropCascade, startedAt,
+        }
+        const showRecoveryWarning = () => {
+          if (!operation.cancelled()) setStatus({ text: t('conversionSnapshotWriteFailed'), kind: 'error' })
+        }
+        operation.wait(convert(prompt, workspaceId, fileId, operation.signal, conversion, showRecoveryWarning)).then(async (outcome) => {
           if (operation.cancelled()) return
-          if (outcome && outcome.ok) {
-            const converted = onlineConversionResult(outcome.text, {
-              compat: engineOfActive === 'mysql' ? false : conversionCompat,
-              sourceSql: active.sql,
-              autonomousMessage: t('pgAutonomousUnsupported'),
-              packageMessage: t('pgPackageNeedsRewrite'),
-              drop: dropStatements,
-              cascade: dropCascade,
-              target: conversionTarget,
-            })
-            const patch = {
-              result: converted.text,
-              status: 'ok',
-              note: '',
-              aiConverted: true,
-              applied: [],
-              warnings: (engineOfActive === 'mysql' ? MYSQL_WARNINGS : LOCAL_WARNINGS)
-                .filter(warning => warning.pattern !== null && warning.pattern.test(converted.text))
-                .map(warning => warning.id),
-              durationMs: Date.now() - startedAt,
-              convertedAt: Date.now(),
-              updatedAt: Date.now(),
-            }
-            if (!await confirmManualReplacement(active, patch.result) || operation.cancelled()) return
-            saveFileConversion(fileId, { ...patch, replaceManual: active.manualResult === true })
-            setStatus({ text: converted.keptSource ? t('onlineCompatKept') : t('convertDone'), kind: 'ok' })
-            return
-          }
-          const failPatch = {
-            result: '',
-            status: 'error',
-            note: (outcome && outcome.message) || t('convertFailed'),
-            applied: [],
-            warnings: [],
-            durationMs: Date.now() - startedAt,
-            convertedAt: Date.now(),
-            updatedAt: Date.now(),
-          }
-          saveFileConversion(fileId, failPatch)
-          setStatus({ text: (outcome && outcome.message) || t('convertFailed'), kind: 'error' })
+          return finishOnlineConversion(active, conversion, operation, outcome)
         }).catch((error) => {
           if (operation.cancelled()) return
           const message = error && error.message ? error.message : String(error)
-          saveFileConversion(fileId, { status: 'error', note: message, applied: [], warnings: [], convertedAt: Date.now(), updatedAt: Date.now() })
+          saveFileConversion(fileId, { expectedSource: conversion.sourceSql, status: 'error', note: message, applied: [], warnings: [], convertedAt: Date.now(), updatedAt: Date.now() })
           setStatus({ text: message, kind: 'error' })
         }).finally(() => {
           clearInflight()
@@ -11954,45 +12567,35 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           Promise.resolve(archiveOne(inflight.sessionId)).catch(() => {})
           return
         }
-        const resumeTask = tasksRef.current.find(task => task.id === target.taskId)
-        const resumeDialect = targetDialectForTask(resumeTask, connections)
+        const snapshot = inflight.conversion
+        const conversion = { ...snapshot, sourceSql: target.sql }
         const operation = startInterruptibleJob('convert', { taskId: target.taskId, total: 1, label: target.name })
         operation.signal.addEventListener('abort', () => {
           Promise.resolve(archiveOne(inflight.sessionId)).catch(() => {})
         }, { once: true })
         setBusy({ fileId: target.id, seconds: 0 })
-        operation.wait(collect(inflight.sessionId, operation.signal)).then((outcome) => {
-          if (operation.cancelled()) return
-          if (outcome && outcome.ok) {
-            const resumeEngine = fileEngine(target, resumeTask)
-            const converted = onlineConversionResult(outcome.text, {
-              compat: resumeEngine !== 'mysql' && resumeDialect === 'oracle',
-              sourceSql: target.sql,
-              autonomousMessage: t('pgAutonomousUnsupported'),
-              packageMessage: t('pgPackageNeedsRewrite'),
-              drop: dropStatements,
-              cascade: dropCascade,
-              target: resumeDialect === 'mysql' ? 'mysql' : 'pg',
-            })
-            const patch = {
-              result: converted.text,
-              status: 'ok',
-              applied: [],
-              warnings: (resumeEngine === 'mysql' ? MYSQL_WARNINGS : LOCAL_WARNINGS)
-                .filter(warning => warning.pattern !== null && warning.pattern.test(converted.text))
-                .map(warning => warning.id),
-              convertedAt: Date.now(),
-              updatedAt: Date.now(),
+        const resume = async () => {
+          let matches
+          try {
+            if (typeof snapshot?.sourceDigest === 'string') {
+              matches = await sha256Text(target.sql) === snapshot.sourceDigest
+            } else if (typeof snapshot?.sourceSql === 'string') {
+              matches = target.sql === snapshot.sourceSql
             }
-            saveFileConversion(target.id, { ...patch, aiConverted: true })
-          } else {
-            const patch = { status: 'error', note: (outcome && outcome.message) || '', convertedAt: Date.now(), updatedAt: Date.now() }
-            saveFileConversion(target.id, patch)
+          } catch { /* The recovery snapshot could not be verified. */ }
+          if (operation.cancelled()) return
+          if (matches !== true) {
+            setStatus({ text: t(matches === false ? 'conversionSourceChanged' : 'conversionSnapshotMissing'), kind: 'error' })
+            void archiveOne(inflight.sessionId)
+            return
           }
-        }).catch(error => {
+          const outcome = await collect(inflight.sessionId, operation.signal)
+          return finishOnlineConversion(target, conversion, operation, outcome)
+        }
+        operation.wait(resume()).catch(error => {
           if (operation.cancelled()) return
           const message = error && error.message ? error.message : String(error)
-          saveFileConversion(target.id, { status: 'error', note: message, applied: [], warnings: [], convertedAt: Date.now(), updatedAt: Date.now() })
+          saveFileConversion(target.id, { expectedSource: conversion.sourceSql, status: 'error', note: message, applied: [], warnings: [], convertedAt: Date.now(), updatedAt: Date.now() })
         }).finally(() => {
           clearInflight()
           setBusy(null)
@@ -12042,6 +12645,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         })
       }
       const saveConn = async () => {
+        if (!connectionsReady) return
         if (connDraft === null) return
         const port = Number(connDraft.port)
         if (connDraft.name.trim() === '' || connDraft.host.trim() === '' || !Number.isInteger(port) || port <= 0 || port > 65535) {
@@ -12067,8 +12671,12 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         const next = exists
           ? connections.map(item => (item.id === draft.id ? savedDraft : item))
           : [...connections, savedDraft]
-        setConnections(next)
-        const persisted = await persistConnections(next)
+        const saved = await persistConnections(next, connections).catch(() => false)
+        if (!Array.isArray(saved)) {
+          setStatus({ text: t(saved === 'conflict' ? 'connWriteConflict' : 'storageWriteFailed'), kind: 'error' })
+          return
+        }
+        setConnections(saved)
         // 连接默认库变了：把仍沿用旧默认库（或系统库）的源库任务同步到新库。
         if (previousConn !== undefined && newDefaultSchema !== '' && oldDefaultSchema !== newDefaultSchema) {
           const synced = tasksRef.current.map(task => {
@@ -12079,15 +12687,23 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             }
             return task
           })
-          if (synced.some((task, index) => task !== tasksRef.current[index])) persistTasks(synced)
+          const changedIds = new Set(synced.filter((task, index) => task !== tasksRef.current[index]).map(task => task.id))
+          if (changedIds.size > 0) {
+            if (!await persistTasks(synced)) return
+            if (changedIds.has(selectedTaskRef.current)) {
+              setSchema(synced.find(task => task.id === selectedTaskRef.current).schema)
+            }
+            commitFiles(list => list.map(file => changedIds.has(file.taskId) && file.result
+              ? { ...file, requiresReconversion: true, updatedAt: Date.now() }
+              : file))
+          }
         }
         setConnDraft(null)
         setShowPassword(false)
-        setStatus(persisted
-          ? { text: t('connSaved'), kind: 'ok' }
-          : { text: t('connSavedMemoryOnly'), kind: 'error' })
+        setStatus({ text: t('connSaved'), kind: 'ok' })
       }
       const removeConn = async (id) => {
+        if (!connectionsReady) return
         const target = connections.find(item => item.id === id)
         if (!(await askConfirm({
           title: t('connDelete'),
@@ -12095,8 +12711,12 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           confirmLabel: t('connDelete'),
         }))) return
         const next = connections.filter(item => item.id !== id)
-        setConnections(next)
-        await persistConnections(next)
+        const saved = await persistConnections(next, connections).catch(() => false)
+        if (!Array.isArray(saved)) {
+          setStatus({ text: t(saved === 'conflict' ? 'connWriteConflict' : 'storageWriteFailed'), kind: 'error' })
+          return
+        }
+        setConnections(saved)
       }
       const testConn = async () => {
         if (connDraft === null) return
@@ -12401,11 +13021,12 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           }
           if (added.length) {
             const next = [...connections, ...added]
-            if (!await persistConnections(next)) {
-              setStatus({ text: t('storageWriteFailed'), kind: 'error' })
+            const saved = await persistConnections(next, connections).catch(() => false)
+            if (!Array.isArray(saved)) {
+              setStatus({ text: t(saved === 'conflict' ? 'connWriteConflict' : 'storageWriteFailed'), kind: 'error' })
               return
             }
-            setConnections(next)
+            setConnections(saved)
           }
           setStatus({ text: t('connImportDone', { added: added.length, skipped: imported.length - added.length }), kind: 'ok' })
         } catch {
@@ -12439,6 +13060,54 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         setTheme(next)
         saveTheme(next)
       }
+      const saveCleanedFiles = async (updater, cleanup) => {
+        const db = fileDatabaseRef.current
+        if (db && cleanup) {
+          const saved = fileWritesRef.current.then(async () => {
+            if (unsavedFilesRef.current.size) return false
+            const before = filesRef.current
+            const next = updater(before)
+            const changes = fileDatabaseChanges(before, next)
+            const affected = new Set([...changes.put.map(file => file.id), ...changes.remove])
+            const bases = new Map([...affected].map(id => [id, undefined]))
+            for (const file of before) {
+              if (affected.has(file.id)) {
+                const hydrated = hydratedFileBasesRef.current
+                bases.set(file.id, hydrated.has(file) ? hydrated.get(file) : file)
+              }
+            }
+            await writeFileDatabase(db, changes, bases, cleanup)
+            for (const id of changes.remove) removedFileIdsRef.current.add(id)
+            if (filesRef.current === before) {
+              filesRef.current = next
+              setFiles(next)
+            } else {
+              const original = new Map(before.map(file => [file.id, file]))
+              const updated = new Map(changes.put.map(file => [file.id, file]))
+              const liveIds = new Set(filesRef.current.map(file => file.id))
+              const merged = filesRef.current.flatMap(file => affected.has(file.id) && file === original.get(file.id)
+                ? updated.has(file.id) ? [updated.get(file.id)] : []
+                : [file])
+              for (const file of changes.put) if (!original.has(file.id) && !liveIds.has(file.id)) merged.push(file)
+              filesRef.current = merged
+              setFiles(merged)
+            }
+            try { window.localStorage.setItem(FILE_DB_SIGNAL, String(Date.now()) + Math.random()) } catch { /* Best effort. */ }
+            return true
+          }).catch(() => false)
+          fileWritesRef.current = saved.then(() => {})
+          if (await saved) return true
+          setStatus({ text: t('storageWriteFailed'), kind: 'error' })
+          return false
+        }
+        const written = commitFiles(updater)
+        await fileWritesRef.current
+        if (written === false || unsavedFilesRef.current.size || pendingLocalFilesRef.current.size) {
+          setStatus({ text: t('storageWriteFailed'), kind: 'error' })
+          return false
+        }
+        return true
+      }
       const clearFetchedSql = async () => {
         if (!(await askConfirm({
           title: t('settingsClearFetched'),
@@ -12446,14 +13115,13 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           confirmLabel: t('settingsCleanupAction'),
         }))) return
         if (jobRef.current !== null) return
-        for (const file of filesRef.current) {
-          if (file.origin === 'source') depsCacheRef.current.delete(file.id)
-        }
+        const fetchedIds = filesRef.current.filter(file => file.origin === 'source').map(file => file.id)
+        if (!await saveCleanedFiles(list => list.filter(file => file.origin !== 'source'), { checkpointTaskId: null })) return
+        for (const id of fetchedIds) depsCacheRef.current.delete(id)
         saveDepsCache(depsCacheRef.current)
-        commitFiles(list => list.filter(file => file.origin !== 'source'))
-        persistTasks(tasksRef.current.map(task => (task.origin === 'source'
+        if (!await persistTasks(tasksRef.current.map(task => (task.origin === 'source'
           ? { ...task, objectCount: 0, status: 'new', lastReadAt: undefined, lastReadError: undefined, updatedAt: Date.now() }
-          : task)))
+          : task)))) return
         setActiveId('')
         setStatus({ text: t('settingsClearedFetched'), kind: 'ok' })
       }
@@ -12464,21 +13132,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           confirmLabel: t('settingsCleanupAction'),
         }))) return
         if (jobRef.current !== null) return
-        commitFiles(list => list.map(file => ({
-          ...file,
-          result: '',
-          status: 'idle',
-          note: '',
-          aiConverted: undefined,
-          applied: undefined,
-          warnings: undefined,
-          durationMs: undefined,
-          convertedAt: undefined,
-          execStatus: undefined,
-          execNote: '',
-          execAt: undefined,
-          updatedAt: Date.now(),
-        })))
+        if (!await saveCleanedFiles(list => list.map(clearedFile))) return
         setStatus({ text: t('settingsClearedConverted'), kind: 'ok' })
       }
       const settingsRow = (label, hint, control) => h('div', { className: 'hch-settingsRow' },
@@ -12643,51 +13297,39 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
       const applyTaskCleanup = async () => {
         if (cleanupTask === undefined || isTaskLocked(cleanupTask.id)) return
         const { source, converted, logs, cache } = cleanupDraft
+        const taskId = cleanupTask.id
+        const ownedIds = filesRef.current.filter(file => file.taskId === taskId).map(file => file.id)
+        const cleanup = {
+          historyTaskId: source || logs ? taskId : undefined,
+          checkpointTaskId: source || cache ? taskId : undefined,
+        }
+        const clearFiles = list => source
+          ? list.filter(file => file.taskId !== taskId)
+          : list.map(file => {
+            if (file.taskId !== taskId) return file
+            if (converted && hasConversionData(file)) return clearedFile(file)
+            if (logs && hasLog(file)) return { ...file, note: '', execNote: '', execAt: undefined, durationMs: undefined, updatedAt: Date.now() }
+            return file
+          })
+        if (!await saveCleanedFiles(clearFiles, cleanup)) return
         if (source || logs) {
-          try {
-            await taskExecutionRuns(fileDatabaseRef.current, cleanupTask.id, null)
-            setCleanupHistory({ taskId: cleanupTask.id, count: 0 })
-            if (activeTaskId === cleanupTask.id) setExecutionRuns([])
-          } catch {
-            setStatus({ text: t('storageWriteFailed'), kind: 'error' })
-            return
-          }
+          setCleanupHistory({ taskId, count: 0 })
+          if (activeTaskId === taskId) setExecutionRuns([])
         }
         if (source || cache) {
-          try {
-            await taskCheckpointStorage(fileDatabaseRef.current, cleanupTask.id)
-          } catch {
-            setStatus({ text: t('storageWriteFailed'), kind: 'error' })
-            return
-          }
-          for (const file of filesRef.current) {
-            if (file.taskId === cleanupTask.id) depsCacheRef.current.delete(file.id)
-          }
+          for (const id of ownedIds) depsCacheRef.current.delete(id)
           saveDepsCache(depsCacheRef.current)
-          if (activeTaskId === cleanupTask.id) {
+          if (activeTaskId === taskId) {
             setDepsState({ loading: false, error: '', from: '', fileId: '', items: [], fetched: false })
             setDepsOpenDdl('')
           }
           setStorageRevision(value => value + 1)
         }
         if (source) {
-          commitFiles(list => list.filter(file => file.taskId !== cleanupTask.id))
-          patchTask(cleanupTask.id, { objectCount: 0, status: 'new', lastReadAt: undefined, lastReadError: undefined, lastExecMetrics: undefined, updatedAt: Date.now() })
-          if (activeTaskId === cleanupTask.id) {
-            setActiveId('')
-            setDepsState({ loading: false, error: '', from: '', fileId: '', items: [], fetched: false })
-            setDepsOpenDdl('')
-          }
-        } else {
-          commitFiles(list => list.map(file => {
-            if (file.taskId !== cleanupTask.id) return file
-            if (converted && hasConversionData(file)) return { ...clearedFile(file), aiConverted: undefined }
-            if (logs && hasLog(file)) return { ...file, note: '', execNote: '', execAt: undefined, durationMs: undefined, updatedAt: Date.now() }
-            return file
-          }))
-          if (logs && (cleanupTask.lastReadError || cleanupTask.lastExecMetrics)) {
-            patchTask(cleanupTask.id, { lastReadError: undefined, lastExecMetrics: undefined, updatedAt: Date.now() })
-          }
+          if (!await patchTask(taskId, { objectCount: 0, status: 'new', lastReadAt: undefined, lastReadError: undefined, lastExecMetrics: undefined, updatedAt: Date.now() })) return
+          if (activeTaskId === taskId) setActiveId('')
+        } else if (logs && (cleanupTask.lastReadError || cleanupTask.lastExecMetrics)) {
+          if (!await patchTask(taskId, { lastReadError: undefined, lastExecMetrics: undefined, updatedAt: Date.now() })) return
         }
         setCleanupDraft(null)
         setStatus({ text: t('taskCleanupDone'), kind: 'ok' })
@@ -12941,12 +13583,19 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           setDepsState({ loading: false, error: t('depsNeedSource'), from: '', fileId: file.id, items: [], fetched: false })
           return
         }
-        const objectName = String(file.name ?? '').replace(/\.sql$/i, '').trim()
+        const objectName = dependencySourceName(file)
         if (objectName === '') return
+        const schema = dependencySchema(conn, activeTask.schema)
+        const source = dependencySource(file, conn, schema)
+        const sourceIsCurrent = () => {
+          const live = filesRef.current.find(item => item.id === file.id)
+          const context = live && dependencyContext(live)
+          return context?.source === source && context.conn.password === conn.password
+        }
         const showCached = (cached) => setDepsState({
-          loading: false, error: '', from: cached.from, fileId: file.id, fetched: true, items: cached.items,
+          loading: false, error: '', from: cached.from, fileId: file.id, source, fetched: true, items: cached.items,
         })
-        const cached = depsCacheRef.current.get(file.id)
+        const cached = cachedDependencies(file)
         if (cached !== undefined && !refresh) {
           showCached(cached)
           return
@@ -12955,12 +13604,16 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         setDepsState({ loading: true, error: '', from: '', fileId: file.id, items: [], fetched: false })
         const finish = (patch) => setDepsState(current => current.fileId !== file.id
           ? current
-          : { loading: false, error: '', from: '', fileId: file.id, items: [], fetched: false, ...patch })
+          : { loading: false, error: '', from: '', fileId: file.id, source, items: [], fetched: false, ...patch })
         if (depsRequestsRef.current.has(file.id)) return
         const request = (async () => {
           const pending = depsPrefetchRef.current.get(file.id)
           if (pending !== undefined) await pending.catch(() => {})
-          const prefetched = depsCacheRef.current.get(file.id)
+          if (!sourceIsCurrent()) {
+            finish({})
+            return
+          }
+          const prefetched = cachedDependencies(file)
           if (prefetched !== undefined && (pending !== undefined || !refresh)) {
             finish({ from: prefetched.from, fetched: true, items: prefetched.items })
             return
@@ -12977,13 +13630,15 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 database: conn.database,
                 user: conn.user,
                 password: conn.password ?? '',
-                schema: conn.kind === 'mysql'
-                  ? (conn.database || '')
-                  : ((activeTask.schema ?? '').trim() || conn.schema || ''),
+                schema,
                 name: objectName,
               }),
             })
             const value = await response.json().catch(() => ({}))
+            if (!sourceIsCurrent()) {
+              finish({})
+              return
+            }
             if (response.status === 404) {
               finish({ error: t('depsHostStale') })
               return
@@ -13000,12 +13655,19 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 type: typeof item.type === 'string' ? item.type : '',
                 ddl: typeof item.ddl === 'string' ? item.ddl : '',
               }))
-            if (!filesRef.current.some(item => item.id === file.id)) return
-            depsCacheRef.current.set(file.id, { from: conn.kind, items })
+            const catalogs = Array.isArray(value.incompleteCatalogs) ? value.incompleteCatalogs : []
+            if (catalogs.length || value.truncated === true) {
+              if (depsCacheRef.current.delete(file.id)) saveDepsCache(depsCacheRef.current)
+              finish({ from: conn.kind, fetched: false, items,
+                error: [catalogs.length ? t('depsIncomplete', { catalogs: catalogs.join(', ') }) : '',
+                  value.truncated === true ? t('depsTruncated') : ''].filter(Boolean).join(' ') })
+              return
+            }
+            depsCacheRef.current.set(file.id, { source, from: conn.kind, items })
             saveDepsCache(depsCacheRef.current)
             finish({ from: conn.kind, fetched: true, items })
           } catch (error) {
-            finish({ error: error && error.message ? error.message : String(error) })
+            finish(sourceIsCurrent() ? { error: error && error.message ? error.message : String(error) } : {})
           }
         })()
         depsRequestsRef.current.set(file.id, request)
@@ -13025,8 +13687,9 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
       }, [files, dependencyTaskId, active.id])
       /** 是否已经连库查过（即使结果为空也算）；用于区分“没查过”和“源库确实没有依赖”。 */
       const activeDepsLoading = depsState.fileId === active.id && depsState.loading
-      const depsFetched = depsState.fileId === active.id && depsState.fetched === true
-      const dbDeps = depsFetched ? depsState.items : []
+      const depsSourceMatches = depsState.fileId === active.id && depsState.source === dependencyContext(active)?.source
+      const depsFetched = depsSourceMatches && depsState.fetched === true
+      const dbDeps = depsSourceMatches ? depsState.items : []
       const staticDependencies = React.useMemo(() => dependencyRefsOf(active.sql, knownObjectNames)
         .filter(ref => ref.name !== activeObjectName)
         .map((ref) => {
@@ -13044,9 +13707,11 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         && staticDependencies.every(item => item.status === 'loaded' && item.ddl.trim())
       /** 源库结果优先；源库确实没有结果时，静态识别仅作为参考列出。 */
       const dbDependencyItems = dbDeps
-        .filter(item => String(item.name).toLowerCase() !== activeObjectName)
+        .filter(item => item.name !== dependencySourceName(active) || item.type !== active.objType)
         .map(item => {
-        const owner = knownObjectNames.get(String(item.name).toLowerCase())
+        const matches = files.filter(file => file.taskId === dependencyTaskId && file.id !== active.id
+          && dependencySourceName(file) === item.name && (!item.type || !file.objType || file.objType === item.type))
+        const owner = matches.length === 1 ? matches[0] : undefined
         return {
           name: item.name,
           type: item.type,
@@ -13370,9 +14035,16 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
       /** 批量预取：给一批对象一次性读回依赖（一次 JVM），结果写入按文件缓存。 */
       const prefetchDependencies = async (list, conn, schema) => {
         const BATCH = 120
+        const review = new Set()
+        const markForReview = (files) => {
+          for (const file of files) {
+            const name = dependencySourceName(file)
+            if (name) review.add(name)
+          }
+        }
         for (let index = 0; index < list.length; index += BATCH) {
           const slice = list.slice(index, index + BATCH)
-          const names = slice.map(file => String(file.name ?? '').replace(/\.sql$/i, '').trim()).filter(Boolean)
+          const names = [...new Set(slice.map(dependencySourceName).filter(Boolean))]
           if (names.length === 0) continue
           try {
             const response = await fetch('/api/hgdb-convert-studio/dependencies', {
@@ -13390,38 +14062,58 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 names,
               }),
             })
-            if (response.status === 404) break
+            if (response.status === 404) {
+              markForReview(list.slice(index))
+              break
+            }
             const value = await response.json().catch(() => ({}))
-            if (!response.ok || value.ok !== true) continue
+            if (!response.ok || value.ok !== true) {
+              markForReview(slice)
+              continue
+            }
+            const batchIncomplete = value.truncated === true
+              || (Array.isArray(value.incompleteCatalogs) && value.incompleteCatalogs.length > 0)
             const results = Array.isArray(value.results) ? value.results : []
             const byObject = new Map()
             for (const item of results) {
               if (item !== null && typeof item === 'object' && typeof item.object === 'string') {
-                byObject.set(item.object.toLowerCase(), Array.isArray(item.deps) ? item.deps : [])
+                byObject.set(item.object, item)
               }
             }
-            const liveIds = new Set(filesRef.current.map(file => file.id))
+            const liveById = new Map(filesRef.current.map(file => [file.id, file]))
             for (const file of slice) {
-              if (!liveIds.has(file.id)) continue
-              const key = String(file.name ?? '').replace(/\.sql$/i, '').trim().toLowerCase()
-              const deps = byObject.get(key)
-              if (deps === undefined) continue
-              depsCacheRef.current.set(file.id, { from: conn.kind, items: deps.map(dep => ({ name: dep.name, type: dep.type, ddl: '' })) })
+              const live = liveById.get(file.id)
+              const context = live && dependencyContext(live)
+              const source = dependencySource(file, conn, schema)
+              if (context?.source !== source || context.conn.password !== conn.password) continue
+              const key = dependencySourceName(file)
+              const result = byObject.get(key)
+              if (batchIncomplete || !Array.isArray(result?.deps) || result.truncated === true
+                || (Array.isArray(result.incompleteCatalogs) && result.incompleteCatalogs.length > 0)) {
+                review.add(key)
+                continue
+              }
+              depsCacheRef.current.set(file.id, { source, from: conn.kind, items: result.deps.map(dep => ({ name: dep.name, type: dep.type, ddl: '' })) })
             }
           } catch {
-            /* 单批失败不影响其它批次 */
+            markForReview(slice)
           }
         }
         saveDepsCache(depsCacheRef.current)
+        return [...review]
       }
 
+      const dependencyDdlKey = (file, item, source = dependencyContext(file)?.source) =>
+        JSON.stringify([file.id, source, item.name, item.type || ''])
       /** 按需加载某个依赖对象的 DDL（源库单对象查询）。 */
       const loadDependencyDdl = async (item, options) => {
         const silent = options !== undefined && options !== null && options.silent === true
         if (activeTask === undefined || item === undefined || !item.name) return
         const conn = connections.find(connItem => connItem.id === (activeTask.sourceId ?? ''))
         if (conn === undefined) return
-        const ddlKey = `${active.id}|${item.name}`
+        const context = dependencyContext(active)
+        if (!context) return
+        const ddlKey = dependencyDdlKey(active, item, context.source)
         if (depsDdlRef.current.has(ddlKey)) return
         if (!silent) setDepsDdlLoading(ddlKey)
         try {
@@ -13443,12 +14135,16 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           })
           const value = await response.json().catch(() => ({}))
           const first = Array.isArray(value.items) ? value.items[0] : undefined
-          const ddl = first !== undefined && typeof first.ddl === 'string' ? first.ddl : ''
-          depsDdlRef.current.set(ddlKey, ddl)
+          const live = filesRef.current.find(file => file.id === active.id)
+          const current = live && dependencyContext(live)
+          if (response.ok && value.ok === true && typeof first?.ddl === 'string' && first.ddl.trim()
+            && current?.source === context.source && current.conn.password === conn.password) {
+            depsDdlRef.current.set(ddlKey, first.ddl)
+          }
         } catch {
-          depsDdlRef.current.set(ddlKey, '')
+          /* Reopening the row can retry a failed lookup. */
         } finally {
-          if (!silent) setDepsDdlLoading('')
+          if (!silent) setDepsDdlLoading(current => current === ddlKey ? '' : current)
         }
       }
 
@@ -13456,7 +14152,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
       React.useEffect(() => {
         if (sourceTab !== 'deps' || !depsFetched || dbDependencyItems.length === 0) return
         const pending = dbDependencyItems
-          .filter(item => !item.ddl.trim() && depsDdlRef.current.get(`${active.id}|${item.name}`) === undefined)
+          .filter(item => !item.ddl.trim() && !depsDdlRef.current.has(dependencyDdlKey(active, item)))
           .slice(0, 12)
         if (pending.length === 0) return
         let cancelled = false
@@ -14029,17 +14725,17 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                       h('small', null, depsFetched ? t('depsNoDepsHint') : t('depsHint')))
                     : h(React.Fragment, null,
                       h('div', { className: 'hcs-depsList' }, activeDependencies.map(item => {
-                        const ddlKey = `${active.id}|${item.name}`
+                        const ddlKey = dependencyDdlKey(active, item)
                         const cachedDdl = depsDdlRef.current.get(ddlKey)
                         const rowDdl = item.ddl ? item.ddl : (cachedDdl ?? '')
                         const ddlLoading = depsDdlLoading === ddlKey
-                        const openDdl = depsOpenDdl === item.name
+                        const openDdl = depsOpenDdl === ddlKey
                         const toggleDdl = () => {
                           if (openDdl) {
                             setDepsOpenDdl('')
                             return
                           }
-                          setDepsOpenDdl(item.name)
+                          setDepsOpenDdl(ddlKey)
                           if (rowDdl === '') loadDependencyDdl(item)
                         }
                         return h('div', { key: `${item.status}-${item.name}`, className: 'hcs-depsItem' },
@@ -14163,7 +14859,10 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                     type: 'button',
                     className: `hcs-btn${executing ? ' hcs-btnBusy' : ''}`,
                     disabled: job !== null || !contextReady || !canExecuteResult(active) || !hasTarget,
-                    title: hasTarget ? t('execCurrentHint') : t('execNoTarget'),
+                    title: !hasTarget ? t('execNoTarget')
+                      : active.sourceObjectUnconfirmed ? t('sourceObjectUnconfirmed')
+                      : hasExecutableSql(active) && resultDialectUnknown(active) ? t('execDialectUnknown')
+                      : resultDialectMismatch(active, resultDialect) ? t('execDialectChanged') : t('execCurrentHint'),
                     onClick: () => executeFiles([active], 'current'),
                   }, h(StudioIcon, { name: 'play', size: 12 }), executing ? t('executing') : t('executeCurrent')),
                   h('button', { type: 'button', className: 'hcs-btn', onClick: editResultSql, disabled: !hasResult || job !== null }, h(StudioIcon, { name: 'edit', size: 12 }), t('editResultSql')),
@@ -14238,7 +14937,10 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
             h('footer', { className: 'hcs-statusbar' },
             h('div', { className: 'hcs-statusLeft' },
               h('span', { className: 'hcs-statusDot', 'data-kind': status.kind, 'aria-hidden': 'true' }),
-              h('span', { className: 'hcs-statusText', 'data-kind': status.kind, role: 'status', title: status.text || undefined }, status.text || t('statusReady'))),
+              h('span', { className: 'hcs-statusText', 'data-kind': status.kind, role: 'status', title: status.text || undefined }, status.text || t('statusReady')),
+              hasUnsavedSql && h('span', { role: 'status' },
+                t(pendingFileWrites > 0 ? 'sqlWritesPending' : localFileConflict ? 'sqlWriteConflict' : 'sqlWritesFailed')),
+              fileSaveFailed && h('button', { type: 'button', className: 'hcs-btn', disabled: pendingFileWrites > 0, onClick: retryFileSave }, t('retrySqlSave'))),
             h('span', null, activeTask === undefined || targetConn === undefined ? '' : targetConn.name))),
           h('input', {
             type: 'file',
@@ -14374,6 +15076,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           try {
             const parts = []
             let afterSeq
+            let completed = false
             for (let round = 0; round < 30 && !signal?.aborted; round += 1) {
               const value = unwrapRemote(await remote.wait({
                 sessionId,
@@ -14382,7 +15085,9 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 maxMessages: 20,
               }))
               if (signal?.aborted) break
-              if (!value || !value.state) throw new Error('session wait returned no state')
+              if (!value || !value.state || !Array.isArray(value.output?.records)) {
+                return { ok: false, message: t('conversionInvalidResponse'), sessionId }
+              }
               afterSeq = value.state.cursor
               for (const record of value.output.records) {
                 const text = assistantTextOf(record)
@@ -14393,6 +15098,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                   await new Promise(resolve => setTimeout(resolve, 500))
                   continue
                 }
+                completed = true
                 break
               }
               if (value.reason === 'input-required') {
@@ -14400,6 +15106,9 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
               }
             }
             if (signal?.aborted) return { ok: false, sessionId }
+            if (!completed) {
+              return { ok: false, message: t('conversionWaitTimeout'), sessionId }
+            }
             const raw = parts.join('\n\n').trim()
             const text = raw
               .split('\n')
@@ -14425,7 +15134,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
          * Run one conversion in a background Session and return its assistant text.
          * The Session is archived once the run finishes, so the list stays clean.
          */
-        const convert = async (promptText, workspaceId, fileId, signal) => {
+        const convert = async (promptText, workspaceId, fileId, signal, conversion, onRecoveryUnavailable) => {
           const remote = ctx.remote && ctx.remote.session
           if (!remote || typeof remote.create !== 'function') {
             return { ok: false, message: 'session remote is unavailable in this build' }
@@ -14446,7 +15155,15 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
               return { ok: false, sessionId }
             }
             signal?.addEventListener('abort', () => { void archiveQuietly(sessionId) }, { once: true })
-            markInflight(sessionId, fileId)
+            const { sourceSql, ...settings } = conversion
+            let sourceDigest
+            try {
+              sourceDigest = await sha256Text(sourceSql)
+            } catch { /* Conversion can continue without refresh recovery. */ }
+            if (signal?.aborted) return { ok: false, sessionId }
+            if (sourceDigest === undefined || markInflight(sessionId, fileId, { ...settings, sourceDigest }) === false) {
+              onRecoveryUnavailable()
+            }
             const requestId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
               ? crypto.randomUUID()
               : `plsql-${Date.now()}`

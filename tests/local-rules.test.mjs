@@ -11,6 +11,49 @@ runInNewContext(client.replace('__convertLocally: convertLocally,', '__convertLo
   window: { __ModuleLoader__: { load(value) { definition = value } } },
 })
 const { __convertLocally: convert, __regexRules: rules, executionRevision, executionDestination, canRecoverExecution } = definition.factory(() => ({}))
+test('AI conversion only accepts collected output after the session becomes idle', async () => {
+  let collect
+  let calls = 0
+  let archived = 0
+  let finishes = false
+  let malformed = false
+  definition.factory(() => ({})).apply({
+    effect: callback => callback(),
+    locale: { register() {}, bind: () => key => key },
+    slots: {
+      inject(name, callback) { if (name === 'main') callback() },
+      register(slot) { collect = slot.inject().collect },
+    },
+    remote: { session: { async wait() {
+      calls += 1
+      if (malformed) return { state: { cursor: calls }, reason: 'idle', output: {} }
+      return {
+        state: { cursor: calls },
+        reason: finishes && calls === 30 ? 'idle' : 'timeout',
+        output: { records: calls === 1 ? [{
+          event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'SELECT 1;' }] } } },
+        }] : [] },
+      }
+    } } },
+    workspaces: { async archiveSession() { archived += 1 } },
+  })
+  const timedOut = await collect('test-session')
+  assert.equal(calls, 30)
+  assert.equal(timedOut.ok, false)
+  assert.equal(timedOut.message, 'conversionWaitTimeout')
+  assert.equal(timedOut.text, undefined)
+  calls = 0
+  finishes = true
+  const completed = await collect('test-session')
+  assert.equal(calls, 30)
+  assert.equal(completed.ok, true)
+  assert.equal(completed.text, 'SELECT 1;')
+  malformed = true
+  const invalid = await collect('test-session')
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.message, 'conversionInvalidResponse')
+  assert.equal(archived, 3)
+})
 test('execution history only compares objects included in the selected run', () => {
   const { compareExecutionRuns } = definition.factory(() => ({}))
   const before = { objects: [{ id: 'a', status: 'error' }, { id: 'b', status: 'ok' }, { id: 'old', status: 'error' }] }
@@ -79,6 +122,18 @@ test('task backups keep SQL and execution history without connection fields', ()
   assert.doesNotMatch(raw, /password|sourceId|targetId|omit/)
   assert.equal(parseTaskBackup(raw).files[0].execStatus, 'ok')
   assert.throws(() => parseTaskBackup(raw.replace('"version":1', '"version":3')))
+})
+test('task backups retain SQL entered into automatically created files', () => {
+  const { makeTaskBackup } = definition.factory(() => ({}))
+  const blank = { taskId: 't', autoBlank: true, sql: '', result: '' }
+  const backup = makeTaskBackup({ id: 't', name: 'Backup' }, [
+    { ...blank, name: 'sql-01.sql' },
+    { ...blank, name: 'sql-02.sql', sql: 'SELECT 1;', sourceObjectUnconfirmed: true },
+    { ...blank, name: 'renamed.sql' },
+  ])
+  assert.equal(backup.files.map(file => file.name).join(','), 'sql-02.sql,renamed.sql')
+  assert.equal(backup.files[0].sql, 'SELECT 1;')
+  assert.equal(backup.files[0].sourceObjectUnconfirmed, true)
 })
 test('sealed backup rejects changed SQL and missing objects while legacy backups remain readable', async () => {
   const { makeTaskBackup, parseTaskBackup, sealTaskBackup, verifyTaskBackup } = definition.factory(() => ({}))

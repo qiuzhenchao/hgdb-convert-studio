@@ -176,6 +176,7 @@ function protectWindowsCredentials(operation, values) {
 }
 
 /** Read one small JSON request body. */
+/** @param {import('node:http').IncomingMessage} req */
 async function readJson(req) {
   const chunks = []
   let size = 0
@@ -185,10 +186,15 @@ async function readJson(req) {
     chunks.push(chunk)
   }
   const text = Buffer.concat(chunks).toString('utf8')
-  return text === '' ? {} : JSON.parse(text)
+  const body = text === '' ? {} : JSON.parse(text)
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error('请求体必须是 JSON 对象')
+  }
+  return body
 }
 
 /** Reply with one JSON object. */
+/** @param {import('node:http').ServerResponse} res @param {number} status @param {unknown} value */
 function reply(res, status, value) {
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -196,6 +202,7 @@ function reply(res, status, value) {
 }
 
 /** Verify JDBC login using the same Java launcher as reads and execution. */
+/** @param {{jar: string, classes: string, url: string, user: string, password: string, timeoutMs?: number, drivers?: string[]}} options */
 async function runConnTest({ jar, classes, url, user, password, timeoutMs = 20000, drivers = [] }) {
   const run = await runJavaClass({
     jar,
@@ -272,7 +279,11 @@ function javaExecutable() {
   return binary
 }
 
-/** Run one Java class with the bundle's drivers and classes. */
+/**
+ * Run one Java class with the bundle's drivers and classes.
+ * @param {{jar: string, classes: string, mainClass: string, args: string[], timeoutMs?: number, jobId?: string, onLine?: (line: string) => void}} options
+ * @returns {Promise<{code: number | null, output: string}>}
+ */
 function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId = '', onLine }) {
   if (cancelledJobs.has(jobId)) {
     return Promise.resolve({ code: -1, output: '作业已停止' })
@@ -332,7 +343,7 @@ function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId 
       collect(chunk)
       if (!onLine) return
       const lines = (partial + stdout.decode(chunk, { stream: true })).split('\n')
-      partial = lines.pop()
+        partial = lines.pop() ?? ''
       for (const line of lines) onLine(line)
     })
     child.stderr.on('data', collect)
@@ -389,9 +400,15 @@ function parseObjects(output) {
  * Run many scripts in ONE JVM and ONE connection (batch mode).
  * `items` is [{ id, sql }]; returns { code, output, results } where results keep the original ids.
  */
+/** @typedef {import('./contracts.js').ExecutionJournal} ExecutionJournal */
+/** @typedef {import('./contracts.js').SqlBatchResult} SqlBatchResult */
+/** @typedef {import('./contracts.js').SqlBatchItem} SqlBatchItem */
+/** @typedef {{complete: true} | {started: string} | SqlBatchResult} JournalEvent */
+/** @type {Map<string, ExecutionJournal & {jobId: string}>} */
 const executionProgress = new Map()
 const executionJournalDir = join(tmpdir(), 'hgdb-convert-studio-execution')
-const executionJournalPath = id => /^[\w-]+:\d+$/.test(id) && id.length <= 150
+const isExecutionBatchId = id => typeof id === 'string' && id.length <= 150 && /^[\w-]+:\d+$/.test(id)
+const executionJournalPath = id => isExecutionBatchId(id)
   ? join(executionJournalDir, id.replace(':', '_') + '.jsonl') : undefined
 
 function clearExpiredExecutionJournals() {
@@ -406,16 +423,19 @@ function clearExpiredExecutionJournals() {
 }
 clearExpiredExecutionJournals()
 
+/** @param {string} batchId @returns {ExecutionJournal | undefined} */
 function loadExecutionJournal(batchId) {
   const path = executionJournalPath(batchId)
   if (!path) return undefined
   try {
-    const recovered = { started: [], results: [] }
+    /** @type {ExecutionJournal} */
+    const recovered = { started: [], results: [], journalComplete: false }
     for (const line of readFileSync(path, 'utf8').split('\n')) {
       if (!line) continue
       try {
         const event = JSON.parse(line)
-        if (typeof event.started === 'string') recovered.started.push(event.started)
+        if (event.complete === true) recovered.journalComplete = true
+        else if (typeof event.started === 'string') recovered.started.push(event.started)
         else if (typeof event.id === 'string') recovered.results.push(event)
       } catch { /* A crash can leave an incomplete final line. */ }
     }
@@ -423,21 +443,35 @@ function loadExecutionJournal(batchId) {
   } catch { return undefined }
 }
 
+/**
+ * @param {{jar: string, classes: string, items: SqlBatchItem[], url: string, user: string, password: string,
+ *   schema?: string, jobId?: string, batchId?: string}} options
+ * @returns {Promise<import('./contracts.js').SqlBatchResponse & {code: number | null, output: string}>}
+ */
 async function runSqlBatch({ jar, classes, items, url, user, password, schema = '', jobId = '', batchId = '' }) {
   let dir
-  const resultsById = []
-  const started = []
-  if (batchId) executionProgress.set(batchId, { jobId, results: resultsById, started })
+  /** @type {ExecutionJournal & {jobId: string}} */
+  const progress = { jobId, results: [], started: [], journalWriteFailed: false, journalComplete: false }
+  const { results: resultsById, started } = progress
+  if (batchId) executionProgress.set(batchId, progress)
   const journalPath = executionJournalPath(batchId)
+  /** @param {JournalEvent} event */
   const journal = event => {
-    if (!journalPath) return
+    if (!batchId || progress.journalWriteFailed) return
+    if (!journalPath) {
+      progress.journalWriteFailed = true
+      return
+    }
     try {
       mkdirSync(executionJournalDir, { recursive: true, mode: 0o700 })
       appendFileSync(journalPath, JSON.stringify(event) + '\n', { encoding: 'utf8', mode: 0o600 })
-    } catch { /* Live progress remains available when the recovery directory is unwritable. */ }
+    } catch {
+      progress.journalWriteFailed = true
+    }
   }
   try {
     dir = await mkdtemp(join(tmpdir(), 'plsql-batch-'))
+    /** @type {{file: string, id: string}[]} */
     const order = []
     for (let index = 0; index < items.length; index += 1) {
       const name = String(index).padStart(5, '0')
@@ -454,7 +488,7 @@ async function runSqlBatch({ jar, classes, items, url, user, password, schema = 
       args,
       timeoutMs: Math.max(120000, items.length * 4000),
       jobId,
-      onLine: line => {
+      onLine: (/** @type {string} */ line) => {
         if (!batchId || !line.trimStart().startsWith('{')) return
         try {
           const value = JSON.parse(line)
@@ -466,8 +500,8 @@ async function runSqlBatch({ jar, classes, items, url, user, password, schema = 
             }
             return
           }
-          const entry = typeof value.id === 'string' && order[Number(value.id)]
-          if (entry?.file === value.id) {
+          const entry = typeof value.id === 'string' ? order[Number(value.id)] : undefined
+          if (entry && entry.file === value.id) {
             const result = { id: entry.id, ok: value.ok === true, error: value.error ?? '', statements: value.statements ?? 0, line: value.line, at: Date.now() }
             resultsById.push(result)
             journal(result)
@@ -500,11 +534,16 @@ async function runSqlBatch({ jar, classes, items, url, user, password, schema = 
       if (measured['file_' + file] === undefined) continue
       timings[id.startsWith('drop-') ? 'drop' : 'execute'] += measured['file_' + file]
     }
-    return { code: run.code, output: run.output, results, timings }
+    if (run.code === 0 || results.every(item => !item.unconfirmed)) {
+      journal({ complete: true })
+      progress.journalComplete = true
+    }
+    return { code: run.code, output: run.output, results, timings, journalWriteFailed: progress.journalWriteFailed }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return {
       code: -1,
+      journalWriteFailed: progress.journalWriteFailed,
       output: message,
       results: items.map(item => ({ id: item.id, ok: false, error: message, statements: 0 })),
     }
@@ -537,6 +576,12 @@ async function runSqlScript({ jar, classes, sql, url, user, password, jobId = ''
 }
 
 /** @param ctx - Host context owning the web server route. */
+/**
+ * @param {{effect: (register: () => unknown, description: string) => void, webServer: {
+ *   register: (route: {kind: 'exact', path: string, handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>}) => unknown
+ * }}} ctx
+ * @param {{jdbcJar?: string, classes?: string, mysqlJar?: string, hgdbOracleJar?: string, oracleJar?: string}} [config]
+ */
 export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -547,8 +592,14 @@ export function apply(ctx, config = {}) {
         reply(res, 404, { ok: false })
         return
       }
+      let body
       try {
-        const body = await readJson(req)
+        body = await readJson(req)
+      } catch (error) {
+        reply(res, 400, { ok: false, message: error instanceof Error ? error.message : String(error) })
+        return
+      }
+      try {
         if (!['protect', 'unprotect'].includes(body.operation) || !Array.isArray(body.values)
           || body.values.length > 1000 || body.values.some(value => typeof value !== 'string' || value.length > 16000)) {
           reply(res, 400, { ok: false })
@@ -889,14 +940,19 @@ export function apply(ctx, config = {}) {
       const password = typeof body.password === 'string' ? body.password : ''
       const database = typeof body.database === 'string' ? body.database.trim() : ''
       const schema = typeof body.schema === 'string' ? body.schema : ''
-      const items = Array.isArray(body.items)
-        ? body.items
-          .filter(item => item !== null && typeof item === 'object' && typeof item.id === 'string' && typeof item.sql === 'string' && item.sql.trim() !== '')
-          .slice(0, 500)
-          .map(item => ({ id: item.id.slice(0, 200), sql: item.sql }))
-        : []
       const verify = body.verify === true
       const preflight = body.preflight === true || verify
+      const items = body.items === undefined ? [] : body.items
+      if (!Array.isArray(items) || items.length > 500 || items.some(item =>
+        !item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id.trim()
+        || item.id.length > 200 || typeof item.sql !== 'string' || !item.sql.trim())) {
+        reply(res, 400, { ok: false, message: '批次最多包含 500 条有效 SQL，且每条必须有不超过 200 字符的 ID' })
+        return
+      }
+      if (new Set(items.map(item => item.id)).size !== items.length) {
+        reply(res, 400, { ok: false, message: '同一批次中的 SQL 条目 ID 不能重复' })
+        return
+      }
       if (host === '' || !Number.isInteger(port) || port <= 0 || port > 65535 || database === '' || user === '') {
         reply(res, 400, { ok: false, message: '需要有效的目标库连接信息' })
         return
@@ -956,6 +1012,11 @@ export function apply(ctx, config = {}) {
         reply(res, 200, names === undefined ? { ok: false } : { ok: true, names, permissions })
         return
       }
+      const batchId = body.batchId ?? ''
+      if (batchId !== '' && (!jobId || !isExecutionBatchId(batchId) || !batchId.startsWith(jobId + ':'))) {
+        reply(res, 400, { ok: false, message: '批次 ID 与作业 ID 不匹配' })
+        return
+      }
       const run = await runSqlBatch({
         jar: executeJar,
         classes,
@@ -965,16 +1026,17 @@ export function apply(ctx, config = {}) {
         password,
         schema,
         jobId,
-        batchId: typeof body.batchId === 'string' && body.batchId.startsWith(jobId + ':') && jobId ? body.batchId.slice(0, 150) : '',
+        batchId,
       })
       const okCount = run.results.filter(item => item.ok).length
-      reply(res, 200, {
+      reply(res, 200, /** @satisfies {import('./contracts.js').SqlBatchResponse & {ok: boolean, output: string}} */ ({
         ok: okCount === run.results.length,
         message: okCount === run.results.length ? '执行成功' : `${run.results.length - okCount} 个对象执行失败`,
         results: run.results,
         timings: run.timings,
+        journalWriteFailed: run.journalWriteFailed,
         output: run.output.slice(-8000),
-      })
+      }))
     },
   }), 'hgdb-convert-studio: execute batch route')
 
@@ -1054,11 +1116,11 @@ export function apply(ctx, config = {}) {
       const password = typeof body.password === 'string' ? body.password : ''
       const database = typeof body.database === 'string' ? body.database.trim() : ''
       const schema = typeof body.schema === 'string' ? body.schema.trim() : ''
-      const name = typeof body.name === 'string' ? body.name.trim() : ''
+      const name = typeof body.name === 'string' ? body.name : ''
       const names = Array.isArray(body.names)
-        ? body.names.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim()).slice(0, 300)
+        ? body.names.filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 300)
         : []
-      const ddlOf = typeof body.ddlOf === 'string' ? body.ddlOf.trim() : ''
+      const ddlOf = typeof body.ddlOf === 'string' ? body.ddlOf : ''
       const ddlType = typeof body.type === 'string' ? body.type.trim() : ''
       if (host === '' || !Number.isInteger(port) || port <= 0 || port > 65535 || database === '' || user === '') {
         reply(res, 400, { ok: false, message: '需要有效的源库连接信息' })
@@ -1073,7 +1135,9 @@ export function apply(ctx, config = {}) {
       const scope = kind === 'mysql' ? database : schema
       const argsFor = (url) => {
         const value = ['--url', url, '--user', user, '--password', password]
-        if (names.length > 0) value.push('--names', names.join(','))
+        if (names.length > 0) {
+          for (const objectName of names) value.push('--object-name', objectName)
+        }
         else if (ddlOf !== '') value.push('--ddl-of', ddlOf)
         else value.push('--name', name)
         if (ddlType !== '') value.push('--type', ddlType)
@@ -1107,7 +1171,7 @@ export function apply(ctx, config = {}) {
         }
         run = await runDeps(`jdbc:oracle:thin:@//${host}:${port}/${database}`, oracleJar)
         items = run.code === 0 ? parseJsonArray(run.output) : undefined
-        if (items === undefined) {
+        if (items === undefined && !run.output.includes('Oracle dependency catalog query failed:')) {
           const sidRun = await runDeps(`jdbc:oracle:thin:@${host}:${port}:${database}`, oracleJar)
           const sidItems = sidRun.code === 0 ? parseJsonArray(sidRun.output) : undefined
           if (sidItems !== undefined) {
@@ -1117,18 +1181,31 @@ export function apply(ctx, config = {}) {
         }
       }
       if (items === undefined) {
-        const firstLine = run.output.split('\n').find(line => line.trim() !== '') ?? '读取依赖失败'
+        const lines = run.output.split('\n')
+        const detail = lines.find(line => line.includes('Oracle dependency catalog query failed:'))
+        const firstLine = detail?.slice(detail.indexOf('Oracle dependency catalog query failed:'))
+          ?? lines.find(line => line.trim() !== '') ?? '读取依赖失败'
         reply(res, 200, { ok: false, message: firstLine.slice(0, 200), output: run.output.slice(-4000) })
         return
       }
       const clean = items.filter(item => item !== null && typeof item === 'object')
+      const incompleteCatalogs = kind === 'mysql'
+        ? [...new Set([...run.output.matchAll(/^MYSQL_DEPENDENCY_INCOMPLETE ([A-Z_]+)\s*$/gm)].map(match => match[1]))]
+        : []
+      const truncated = /^DEPENDENCY_RESULT_TRUNCATED\s*$/m.test(run.output)
       if (names.length > 0) {
         reply(res, 200, {
           ok: true,
+          incompleteCatalogs,
+          truncated,
           results: clean
             .filter(item => typeof item.object === 'string')
             .map(item => ({
               object: item.object,
+              truncated: item.truncated === true,
+              incompleteCatalogs: Array.isArray(item.incompleteCatalogs)
+                ? item.incompleteCatalogs.filter(catalog => typeof catalog === 'string')
+                : [],
               deps: Array.isArray(item.deps)
                 ? item.deps.filter(dep => dep !== null && typeof dep === 'object' && typeof dep.name === 'string')
                   .map(dep => ({ name: dep.name, type: typeof dep.type === 'string' ? dep.type : '' }))
@@ -1139,6 +1216,8 @@ export function apply(ctx, config = {}) {
       }
       reply(res, 200, {
         ok: true,
+        incompleteCatalogs,
+        truncated,
         items: clean
           .filter(item => typeof item.name === 'string')
           .map(item => ({
@@ -1157,16 +1236,23 @@ export function apply(ctx, config = {}) {
       const jobId = new URL(req.url, 'http://127.0.0.1').searchParams.get('jobId') ?? ''
       const value = jobId === '' ? undefined : jobProgress.get(jobId)
       const batchId = new URL(req.url, 'http://127.0.0.1').searchParams.get('batchId') ?? ''
-      const batch = executionProgress.get(batchId)
       if (batchId) {
-        const recovered = batch?.jobId === jobId ? batch
-          : jobId && batchId.startsWith(jobId + ':') ? loadExecutionJournal(batchId) : undefined
-        reply(res, 200, {
+        if (!jobId || !isExecutionBatchId(batchId) || !batchId.startsWith(jobId + ':')) {
+          reply(res, 400, { ok: false, message: '批次 ID 与作业 ID 不匹配' })
+          return
+        }
+        const batch = executionProgress.get(batchId)
+        const recovered = batch?.jobId === jobId ? batch : loadExecutionJournal(batchId)
+        /** @type {import('./contracts.js').BatchProgress & {ok: true}} */
+        const progress = {
           ok: true,
           results: recovered?.results ?? [],
           started: recovered?.started ?? [],
+          journalWriteFailed: recovered?.journalWriteFailed === true,
+          journalIncomplete: recovered?.journalComplete !== true,
           running: activeChildren.has(jobId),
-        })
+        }
+        reply(res, 200, progress)
         return
       }
       reply(res, 200, value === undefined

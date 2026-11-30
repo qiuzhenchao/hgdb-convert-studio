@@ -3,6 +3,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -10,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * 从源库读取某个对象的依赖清单（连库，不走静态猜测）。
@@ -33,6 +35,7 @@ public class ReadDependencies {
 
     public static void main(String[] argv) throws Exception {
         String url = null, user = null, pass = System.getenv("HGS_JDBC_PASSWORD"), schema = null, name = null, names = null, ddlOf = null, typeHint = null;
+        List<String> batchNames = new ArrayList<String>();
         for (int i = 0; i < argv.length; i++) {
             String key = argv[i];
             if ("--url".equals(key)) url = argv[++i];
@@ -41,11 +44,15 @@ public class ReadDependencies {
             else if ("--schema".equals(key)) schema = argv[++i];
             else if ("--name".equals(key)) name = argv[++i];
             else if ("--names".equals(key)) names = argv[++i];
+            else if ("--object-name".equals(key)) batchNames.add(argv[++i]);
             else if ("--ddl-of".equals(key)) ddlOf = argv[++i];
             else if ("--type".equals(key)) typeHint = argv[++i];
             else throw new IllegalArgumentException("unknown arg: " + key);
         }
-        boolean batch = names != null && !names.trim().isEmpty();
+        if (names != null) {
+            for (String raw : names.split(",")) if (!raw.trim().isEmpty()) batchNames.add(raw.trim());
+        }
+        boolean batch = !batchNames.isEmpty();
         boolean ddlOnly = ddlOf != null && !ddlOf.trim().isEmpty();
         if (url == null || user == null || ((name == null || name.trim().isEmpty()) && !batch && !ddlOnly)) {
             System.err.println("need --url, --user and one of --name / --names / --ddl-of");
@@ -62,13 +69,13 @@ public class ReadDependencies {
             String dbName = schema == null || schema.trim().isEmpty() ? conn.getCatalog() : schema.trim();
             if (ddlOnly) {
                 // 单个对象的 DDL（供依赖行按需展开）
-                String objectName = ddlOf.trim();
+                String objectName = ddlOf;
                 String type = typeHint == null ? "" : typeHint.trim().toUpperCase(Locale.ROOT);
                 String ddl = "";
                 String resolvedType = type;
                 if (mysql) {
                     if (resolvedType.isEmpty()) {
-                        Map<String, String> known = mysqlObjects(conn, dbName);
+                        Map<String, String> known = mysqlObjects(conn, dbName, ReadDependencies::mysqlDependencyWarning);
                         resolvedType = known.getOrDefault(objectName.toLowerCase(Locale.ROOT), "TABLE");
                     }
                     ddl = mysqlDdl(conn, dbName, objectName.toLowerCase(Locale.ROOT), resolvedType);
@@ -84,15 +91,24 @@ public class ReadDependencies {
                 // 批量：一次连接读多个对象的依赖（不含 DDL，体积小、速度快）
                 StringBuilder out = new StringBuilder("[");
                 boolean firstObject = true;
-                for (String raw : names.split(",")) {
-                    String objectName = raw.trim();
+                for (String objectName : batchNames) {
                     if (objectName.isEmpty()) continue;
+                    Set<String> catalogs = new LinkedHashSet<String>();
                     Map<String, String> found = mysql
-                        ? mysqlDependencyTypes(conn, dbName, objectName)
+                        ? mysqlDependencyTypes(conn, dbName, objectName, catalogs::add)
                         : oracleDependencyTypes(conn, dbName, objectName);
                     if (!firstObject) out.append(',');
                     firstObject = false;
-                    out.append("{\"object\":").append(quote(objectName)).append(",\"deps\":[");
+                    out.append("{\"object\":").append(quote(objectName))
+                        .append(",\"truncated\":").append(found.size() > MAX_ITEMS)
+                        .append(",\"incompleteCatalogs\":[");
+                    boolean firstCatalog = true;
+                    for (String catalog : catalogs) {
+                        if (!firstCatalog) out.append(',');
+                        firstCatalog = false;
+                        out.append(quote(catalog));
+                    }
+                    out.append("],\"deps\":[");
                     boolean firstDep = true;
                     int count = 0;
                     for (Map.Entry<String, String> entry : found.entrySet()) {
@@ -110,8 +126,9 @@ public class ReadDependencies {
                 return;
             }
             List<String[]> deps = mysql
-                ? mysqlDependencies(conn, dbName, name.trim())
-                : oracleDependencies(conn, dbName, name.trim());
+                ? mysqlDependencies(conn, dbName, name)
+                : oracleDependencies(conn, dbName, name);
+            if (deps.size() > MAX_ITEMS) System.err.println("DEPENDENCY_RESULT_TRUNCATED");
             StringBuilder json = new StringBuilder("[");
             int count = 0;
             for (String[] dep : deps) {
@@ -128,18 +145,18 @@ public class ReadDependencies {
         }
     }
 
-    private static Map<String, String> mysqlDependencyTypes(Connection conn, String db, String name) {
+    private static Map<String, String> mysqlDependencyTypes(Connection conn, String db, String name, Consumer<String> warn) {
         Map<String, String> found = new LinkedHashMap<String, String>();
-        collectMysqlDependencies(conn, db, name, found);
+        collectMysqlDependencies(conn, db, name, found, warn);
         return found;
     }
 
     private static List<String[]> mysqlDependencies(Connection conn, String db, String name) {
-        Map<String, String> found = mysqlDependencyTypes(conn, db, name);
+        Map<String, String> found = mysqlDependencyTypes(conn, db, name, ReadDependencies::mysqlDependencyWarning);
         return mysqlWithDdl(conn, db, found);
     }
 
-    private static Map<String, String> oracleDependencyTypes(Connection conn, String owner, String name) {
+    private static Map<String, String> oracleDependencyTypes(Connection conn, String owner, String name) throws SQLException {
         Map<String, String> found = new LinkedHashMap<String, String>();
         collectOracleDependencies(conn, owner, name, found);
         return found;
@@ -154,7 +171,7 @@ public class ReadDependencies {
             : "SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM dual";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, ddlType);
-            ps.setString(2, name.toUpperCase(Locale.ROOT));
+            ps.setString(2, name);
             if (schema != null) ps.setString(3, schema);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
@@ -168,7 +185,7 @@ public class ReadDependencies {
         return "";
     }
 
-    private static void collectMysqlDependencies(Connection conn, String db, String name, Map<String, String> found) {
+    private static void collectMysqlDependencies(Connection conn, String db, String name, Map<String, String> found, Consumer<String> warn) {
         String lower = name.toLowerCase(Locale.ROOT);
         // 1) 外键引用
         try (PreparedStatement ps = conn.prepareStatement(
@@ -185,8 +202,8 @@ public class ReadDependencies {
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // 老版本 MySQL 没有该列组合时忽略
+        } catch (SQLException error) {
+            warn.accept("KEY_COLUMN_USAGE");
         }
         // 2) 视图引用
         try (PreparedStatement ps = conn.prepareStatement(
@@ -203,17 +220,17 @@ public class ReadDependencies {
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // MySQL 5.x 没有 VIEW_TABLE_USAGE
+        } catch (SQLException error) {
+            warn.accept("VIEW_TABLE_USAGE");
         }
         // 3) 例程 / 触发器 / 事件体里出现的库内对象名
         StringBuilder body = new StringBuilder();
-        appendBody(body, conn, "SELECT ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND LOWER(ROUTINE_NAME) = ?", db, lower);
-        appendBody(body, conn, "SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND LOWER(TRIGGER_NAME) = ?", db, lower);
-        appendBody(body, conn, "SELECT EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? AND LOWER(EVENT_NAME) = ?", db, lower);
+        appendBody(body, conn, "SELECT ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND LOWER(ROUTINE_NAME) = ?", db, lower, "ROUTINES", warn);
+        appendBody(body, conn, "SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND LOWER(TRIGGER_NAME) = ?", db, lower, "TRIGGERS", warn);
+        appendBody(body, conn, "SELECT EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? AND LOWER(EVENT_NAME) = ?", db, lower, "EVENTS", warn);
         if (body.length() > 0) {
             String text = body.toString().toLowerCase(Locale.ROOT);
-            Map<String, String> known = mysqlObjects(conn, db);
+            Map<String, String> known = mysqlObjects(conn, db, warn);
             for (Map.Entry<String, String> entry : known.entrySet()) {
                 if (entry.getKey().equals(lower)) continue;
                 if (containsWord(text, entry.getKey())) found.putIfAbsent(entry.getKey(), entry.getValue());
@@ -221,7 +238,11 @@ public class ReadDependencies {
         }
     }
 
-    private static void appendBody(StringBuilder body, Connection conn, String sql, String db, String name) {
+    private static void mysqlDependencyWarning(String catalog) {
+        System.err.println("MYSQL_DEPENDENCY_INCOMPLETE " + catalog);
+    }
+
+    private static void appendBody(StringBuilder body, Connection conn, String sql, String db, String name, String catalog, Consumer<String> warn) {
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, db);
             ps.setString(2, name);
@@ -229,15 +250,16 @@ public class ReadDependencies {
                 while (rs.next()) {
                     String text = rs.getString(1);
                     if (text != null) body.append(text).append('\n');
+                    else warn.accept(catalog);
                 }
             }
-        } catch (Exception ignored) {
-            // 某些对象类型不存在对应视图时忽略
+        } catch (SQLException error) {
+            warn.accept(catalog);
         }
     }
 
     /** 库内对象名 → 类型。 */
-    private static Map<String, String> mysqlObjects(Connection conn, String db) {
+    private static Map<String, String> mysqlObjects(Connection conn, String db, Consumer<String> warn) {
         Map<String, String> known = new LinkedHashMap<String, String>();
         try (PreparedStatement ps = conn.prepareStatement(
             "SELECT table_name, table_type FROM information_schema.TABLES WHERE table_schema = ?")) {
@@ -250,8 +272,8 @@ public class ReadDependencies {
                     known.put(table.toLowerCase(Locale.ROOT), "VIEW".equalsIgnoreCase(type) ? "VIEW" : "TABLE");
                 }
             }
-        } catch (Exception ignored) {
-            // ignore
+        } catch (SQLException error) {
+            warn.accept("TABLES");
         }
         try (PreparedStatement ps = conn.prepareStatement(
             "SELECT routine_name, routine_type FROM information_schema.ROUTINES WHERE routine_schema = ?")) {
@@ -264,8 +286,8 @@ public class ReadDependencies {
                     known.put(routine.toLowerCase(Locale.ROOT), type == null ? "FUNCTION" : type.toUpperCase(Locale.ROOT));
                 }
             }
-        } catch (Exception ignored) {
-            // ignore
+        } catch (SQLException error) {
+            warn.accept("ROUTINES");
         }
         return known;
     }
@@ -330,7 +352,7 @@ public class ReadDependencies {
         return "";
     }
 
-    private static List<String[]> oracleDependencies(Connection conn, String owner, String name) {
+    private static List<String[]> oracleDependencies(Connection conn, String owner, String name) throws SQLException {
         Map<String, String> found = oracleDependencyTypes(conn, owner, name);
         List<String[]> out = new ArrayList<String[]>();
         for (Map.Entry<String, String> entry : found.entrySet()) {
@@ -339,13 +361,13 @@ public class ReadDependencies {
         return out;
     }
 
-    private static void collectOracleDependencies(Connection conn, String owner, String name, Map<String, String> found) {
+    private static void collectOracleDependencies(Connection conn, String owner, String name, Map<String, String> found) throws SQLException {
         String schema = owner == null || owner.isEmpty() ? null : owner.toUpperCase(Locale.ROOT);
         String sql = "SELECT referenced_owner, referenced_name, referenced_type FROM all_dependencies WHERE name = ?"
             + (schema == null ? "" : " AND owner = ?")
             + " AND referenced_type IN ('TABLE','VIEW','MATERIALIZED VIEW','FUNCTION','PROCEDURE','PACKAGE','TYPE','TRIGGER','SEQUENCE','SYNONYM')";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, name.toUpperCase(Locale.ROOT));
+            ps.setString(1, name);
             if (schema != null) ps.setString(2, schema);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -354,12 +376,12 @@ public class ReadDependencies {
                     String refType = rs.getString(3);
                     if (refName == null) continue;
                     if (refOwner != null && SYSTEM_SCHEMAS.contains(refOwner.toLowerCase(Locale.ROOT))) continue;
-                    if (refName.equalsIgnoreCase(name) && (schema == null || refOwner == null || refOwner.equalsIgnoreCase(schema))) continue;
-                    found.put(refName.toLowerCase(Locale.ROOT), refType == null ? "TABLE" : refType.toUpperCase(Locale.ROOT));
+                    if (refName.equals(name) && (schema == null || refOwner == null || refOwner.equals(schema))) continue;
+                    found.put(refName, refType == null ? "TABLE" : refType.toUpperCase(Locale.ROOT));
                 }
             }
-        } catch (Exception ignored) {
-            // 权限不足时返回空列表
+        } catch (SQLException error) {
+            throw new SQLException("Oracle dependency catalog query failed: " + error.getMessage(), error);
         }
     }
 
