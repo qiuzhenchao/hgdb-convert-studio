@@ -41,13 +41,28 @@ jobs:
       - name: Local rule regression
         run: node --test --test-isolation=none tests/local-rules.test.mjs
 
-      - name: Published tarball must stay under 20 MB
+      - name: Check the publish contents
         run: |
           set -euo pipefail
-          npm pack --dry-run --json > /tmp/pack.json
-          bytes="$(node -p "require('/tmp/pack.json')[0].size")"
-          echo "tarball bytes=$bytes"
-          test "$bytes" -lt 20971520
+          npm pack --dry-run --json --silent > /tmp/pack.json
+          node -e '
+            const fs = require("node:fs");
+            const [info] = JSON.parse(fs.readFileSync("/tmp/pack.json", "utf8"));
+            console.log(`${info.filename}: ${info.entryCount} files, ${info.size} bytes packed`);
+            if (info.size > 20 * 1024 * 1024) {
+              console.error("::error::tarball exceeds the 20 MB budget");
+              process.exit(1);
+            }
+          '
+
+      - name: NPM_TOKEN must be configured
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::error::NPM_TOKEN secret is missing. Repository Settings → Secrets and variables → Actions → New repository secret, name it NPM_TOKEN."
+            exit 1
+          fi
 
       - name: Publish
         run: npm publish --provenance --access public
