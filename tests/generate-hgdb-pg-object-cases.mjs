@@ -1,18 +1,19 @@
 import { readFileSync } from 'node:fs'
-import { runInNewContext } from 'node:vm'
+import { loadClientConverter } from './load-client-converter.mjs'
 
-const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-let definition
-const instrumented = client.replace('__convertLocally: convertLocally,',
-  '__convertLocally: convertLocally, __mysqlTypeMap: MYSQL_TYPE_MAP,')
-runInNewContext(instrumented, { window: { __ModuleLoader__: { load(value) { definition = value } } } })
-const { __convertLocally: convert, __mysqlTypeMap: mysqlTypeMap } = definition.factory(() => ({}))
+const { __convertLocally: convert, __mysqlTypeMap: mysqlTypeMap } = loadClientConverter(true)
+if (!mysqlTypeMap) throw new Error('MySQL type map unavailable')
+/** @param {string} text */
 const encode = text => Buffer.from(text, 'utf8').toString('base64')
 const erp = readFileSync(new URL('../sql/06-erp-advanced.sql', import.meta.url), 'utf8')
+/** @param {string} kind @param {string} name */
 function erpObject(kind, name) {
   const pattern = new RegExp(`^CREATE OR REPLACE ${kind} ${name}\\b[\\s\\S]*?(?=^/)`, 'im')
-  return erp.match(pattern)[0]
+  const result = erp.match(pattern)
+  if (!result) throw new Error(`ERP fixture missing ${kind} ${name}`)
+  return result[0]
 }
+/** @type {[string, string, string, string, string, string, string?][]} */
 const cases = [
   ['oracle', 'sequence cache and bounds',
     'CREATE SEQUENCE s MINVALUE -999999999999999999999 MAXVALUE 999999999999999999999 START WITH 7 NOCACHE NOCYCLE;',
@@ -263,6 +264,7 @@ const cases = [
     'SELECT read_cursor()', '19'],
 ]
 
+/** @type {[string, string[]][]} */
 const mysqlTypeGroups = [
   ['smallint', ['TINYINT', 'SMALLINT']],
   ['integer', ['MEDIUMINT', 'INT', 'INTEGER', 'YEAR']],

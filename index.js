@@ -3,6 +3,7 @@
  * script execution and schema listing — every engine (Oracle / MySQL / SQL Server / HGDB V9)
  * goes through the bundled JDBC drivers.
  */
+// @ts-check
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'

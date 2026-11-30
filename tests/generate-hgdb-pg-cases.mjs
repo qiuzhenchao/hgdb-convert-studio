@@ -1,11 +1,10 @@
 import { readFileSync } from 'node:fs'
-import { runInNewContext } from 'node:vm'
+import { loadClientConverter } from './load-client-converter.mjs'
 
-const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-let definition
-runInNewContext(client, { window: { __ModuleLoader__: { load(value) { definition = value } } } })
-const { __convertLocally: convert } = definition.factory(() => ({}))
+const { __convertLocally: convert } = loadClientConverter()
+/** @type {[string, string, string, string[]][]} */
 const cases = JSON.parse(readFileSync(new URL('./hgdb-pg-conversion-cases.json', import.meta.url), 'utf8'))
+/** @param {string} text */
 const encode = text => Buffer.from(text, 'utf8').toString('base64')
 
 cases.push(

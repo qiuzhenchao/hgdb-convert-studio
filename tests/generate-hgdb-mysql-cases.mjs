@@ -1,11 +1,8 @@
-import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { runInNewContext } from 'node:vm'
+import { loadClientConverter } from './load-client-converter.mjs'
 
-const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-let definition
-runInNewContext(client, { window: { __ModuleLoader__: { load(value) { definition = value } } } })
-const { __convertLocally: convert } = definition.factory(() => ({}))
+const { __convertLocally: convert } = loadClientConverter()
+/** @param {string} text */
 const encode = text => Buffer.from(text, 'utf8').toString('base64')
 const cases = [
   ['mysql.jsonExtract', 'JSON root',
@@ -17,6 +14,7 @@ const cases = [
 ]
 
 if (process.argv.includes('--objects')) {
+  /** @type {[string, string, (name: string) => string, string, string?][]} */
   const objects = [
     ['VIEW', 'CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW %NAME% AS SELECT 17 AS n;',
       name => 'SELECT n FROM ' + name, '17', 'mysql.viewOptions'],

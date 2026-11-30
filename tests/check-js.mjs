@@ -10,18 +10,23 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const tests = fileURLToPath(new URL('./', import.meta.url))
 const rootNames = readdirSync(root).filter(name => name.endsWith('.js')).map(name => fileURLToPath(new URL('../' + name, import.meta.url)))
 rootNames.push(...readdirSync(tests).filter(name => name.endsWith('.mjs')).map(name => fileURLToPath(new URL(name, import.meta.url))))
-const program = typescript.createProgram(rootNames, {
+const options = {
   allowJs: true,
   checkJs: true,
   noEmit: true,
   strict: true,
   skipLibCheck: true,
-  types: ['node'],
   ...(process.env.TYPESCRIPT_TYPE_ROOTS ? { typeRoots: process.env.TYPESCRIPT_TYPE_ROOTS.split(delimiter) } : {}),
   target: typescript.ScriptTarget.ES2023,
   module: typescript.ModuleKind.NodeNext,
-})
-const diagnostics = typescript.getPreEmitDiagnostics(program)
+}
+const client = fileURLToPath(new URL('../client.js', import.meta.url))
+const browserProgram = typescript.createProgram([client], { ...options, types: [] })
+const nodeProgram = typescript.createProgram(rootNames.filter(name => name !== client), { ...options, types: ['node'] })
+const diagnostics = typescript.sortAndDeduplicateDiagnostics([
+  ...typescript.getPreEmitDiagnostics(browserProgram),
+  ...typescript.getPreEmitDiagnostics(nodeProgram),
+])
 const counts = new Map()
 for (const diagnostic of diagnostics) {
   const file = diagnostic.file ? relative(root, diagnostic.file.fileName) : '(compiler)'
@@ -31,7 +36,7 @@ console.log(`TypeScript ${typescript.version} · ${rootNames.length} JavaScript 
 for (const [file, count] of counts) console.log(`${file}: ${count}`)
 if (process.argv.includes('--details')) {
   console.log(typescript.formatDiagnosticsWithColorAndContext(diagnostics, {
-    getCanonicalFileName: name => name,
+    getCanonicalFileName: (/** @type {string} */ name) => name,
     getCurrentDirectory: () => root,
     getNewLine: () => '\n',
   }))

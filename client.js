@@ -1486,6 +1486,11 @@ window.__ModuleLoader__.load({
       backupExportFailed: '无法生成备份校验值，导出失败。',
       manualSqlDiff: '修订差异',
       manualSqlSaved: '修订已保存，执行和部署校验状态已重置。',
+      undoManualSql: '撤销修订',
+      undoManualSqlConfirm: '恢复修订前的 SQL，并重置执行与部署校验状态。',
+      undoManualSqlWithoutBase: '此文件没有保留修订前的 SQL。撤销将清空当前结果，请重新转换。',
+      manualSqlUndone: '已撤销人工修订。',
+      execResultNeedsReconversion: '结果已保留。请重新转换后再执行。',
       manualSqlState: '人工修订',
       reconvertState: '待重转',
       verificationDifference: '校验有差异',
@@ -2384,6 +2389,11 @@ window.__ModuleLoader__.load({
       backupExportFailed: 'Could not compute the backup checksum. No backup was exported.',
       manualSqlDiff: 'Edit diff',
       manualSqlSaved: 'Changes saved. Execution and deployment check status reset.',
+      undoManualSql: 'Undo changes',
+      undoManualSqlConfirm: 'Restore the SQL before editing and reset execution and deployment checks.',
+      undoManualSqlWithoutBase: 'The original SQL was not retained. Undoing clears the current result so you can convert again.',
+      manualSqlUndone: 'Manual changes undone.',
+      execResultNeedsReconversion: 'The result is available for review. Convert it again before executing.',
       manualSqlState: 'Manually edited',
       reconvertState: 'Needs reconversion',
       verificationDifference: 'Verification differences',
@@ -4009,6 +4019,12 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, #2563eb 12%, transpar
 .hch-wizardOverlay > .hch-confirm { max-height: 100%; overflow-y: auto; }
 .hch-confirm { width: min(420px, 100%); padding: 20px 22px 16px; border: 1px solid rgba(121, 157, 224, .22); border-radius: 16px; background: linear-gradient(160deg, rgba(14, 25, 46, .98), rgba(7, 14, 27, .99)); box-shadow: 0 28px 70px rgba(0, 0, 0, .55); }
 .hch-confirmTitle { margin: 0; color: #f1f7ff; font-size: 15px; font-weight: 700; line-height: 1.45; word-break: break-word; }
+.hch-confirm.hch-confirmSql { width: min(720px, 100%); }
+.hch-confirmSqlEditor { position: relative; box-sizing: border-box; height: clamp(170px, 38vh, 460px); min-height: 130px; margin-top: 12px; overflow: hidden; resize: vertical; border: 1px solid var(--dsw-alias-border-l1, #94a3b8); border-radius: 10px; background: var(--dsw-alias-bg-layer-2); }
+.hch-confirmSqlEditor:focus-within { border-color: var(--dsw-focus-ring-color, #3b82f6); box-shadow: 0 0 0 2px rgba(59, 130, 246, .18); }
+.hch-confirmSqlEditor .hcs-highlight, .hch-confirmSqlEditor .hcs-textarea.hcs-textareaOverlay { position: absolute; inset: 0; width: 100%; height: 100%; overflow: scroll; white-space: pre; }
+.hch-confirmSqlEditor .hcs-highlight { scrollbar-color: transparent transparent; }
+.hch-confirmSqlEditor .sql-kw { font-weight: inherit; }
 .hch-confirmText { margin: 8px 0 0; color: #9db1d2; font-size: 12px; line-height: 1.65; }
 .hch-cleanupOptions { display: grid; gap: 8px; margin-top: 14px; }
 .hch-cleanupOption { display: flex; align-items: flex-start; gap: 9px; padding: 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; }
@@ -8940,7 +8956,7 @@ ${disable}`,
         const execution = patch.status === 'ok' && result.trim() !== '' && result === file.result
           ? {}
           : { execStatus: undefined, execChange: undefined, execNote: '', execAt: undefined, execBeforeLast: undefined, deploymentCheck: undefined }
-        return { ...file, aiConverted: false, manualResult: false, manualBaseSql: undefined, ...changes, result,
+        return { ...file, aiConverted: false, manualResult: false, manualBaseSql: undefined, manualBaseConversion: undefined, ...changes, result,
           requiresReconversion: patch.status === 'ok' ? false : file.requiresReconversion,
           conversionRoute: patch.conversionRoute ?? { engine: fileEngine(file), target: resultDialect, schema: schema.trim() }, ...execution }
       }
@@ -8968,6 +8984,7 @@ ${disable}`,
         deploymentCheck: undefined,
         manualResult: undefined,
         manualBaseSql: undefined,
+        manualBaseConversion: undefined,
         execChange: undefined,
         conversionRoute: undefined,
         requiresReconversion: false,
@@ -8982,7 +8999,8 @@ ${disable}`,
             if (file.result === '' && file.status === 'idle' && file.execStatus === undefined) return file
             changed = true
             const stale = { ...clearedFile(file), requiresReconversion: true }
-            return file.manualResult ? { ...stale, result: file.result, manualResult: true, manualBaseSql: file.manualBaseSql } : stale
+            return file.manualResult ? { ...stale, result: file.result, manualResult: true, manualBaseSql: file.manualBaseSql,
+              manualBaseConversion: file.manualBaseConversion } : stale
           })
           return changed ? next : list
         })
@@ -11788,9 +11806,15 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           return
         }
         if (revised === original.result && !original.requiresReconversion && !resultDialectUnknown(original)) return
+        const base = original.manualResult ? original.manualBaseConversion : {
+          status: original.status, route: original.conversionRoute, aiConverted: original.aiConverted,
+          applied: original.applied, warnings: original.warnings, convertedAt: original.convertedAt,
+        }
         const written = saveFileConversion(original.id, {
           expectedSource: original.sql,
-          result: revised, status: 'ok', manualResult: true, manualBaseSql: original.manualBaseSql ?? original.result,
+          result: revised, status: 'ok', manualResult: true,
+          manualBaseSql: original.manualResult ? original.manualBaseSql : original.result,
+          manualBaseConversion: base && { ...base, stale: base.stale || original.requiresReconversion === true },
           applied: [], warnings: [], note: '', convertedAt: Date.now(), updatedAt: Date.now(),
           execErrorLine: undefined, execCauseId: undefined,
         })
@@ -11801,6 +11825,38 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         setPaneTab('diff')
         setStatus({ text: t('manualSqlSaved'), kind: 'ok' })
+      }
+      const undoManualSql = async () => {
+        const original = active
+        if (!original.manualResult || jobRef.current !== null || confirmResolveRef.current !== null) return
+        const baseSql = original.manualBaseSql
+        const hasBase = typeof baseSql === 'string'
+        if (!await askConfirm({
+          title: t('undoManualSql'),
+          message: t(hasBase ? 'undoManualSqlConfirm' : 'undoManualSqlWithoutBase'),
+          confirmLabel: t('undoManualSql'),
+        }) || jobRef.current !== null) return
+        if (filesRef.current.find(file => file.id === original.id) !== original) {
+          setStatus({ text: t('manualSqlEditStale'), kind: 'error' })
+          return
+        }
+        const base = original.manualBaseConversion
+        const cleared = clearedFile(original)
+        const restored = hasBase ? {
+          ...cleared, result: baseSql, status: base?.status ?? 'idle', aiConverted: base?.aiConverted,
+          applied: base?.applied, warnings: base?.warnings, convertedAt: base?.convertedAt, conversionRoute: base?.route,
+          requiresReconversion: original.requiresReconversion === true || base?.stale === true
+            || base?.route?.target !== resultDialect || base.route.schema !== schema.trim(),
+        } : cleared
+        const written = commitFiles(list => list.map(file => file === original ? restored : file))
+        await fileWritesRef.current
+        if (written === false || unsavedFilesRef.current.has(original.id) || pendingLocalFilesRef.current.has(original.id)) {
+          setStatus({ text: t('storageWriteFailed'), kind: 'error' })
+          return
+        }
+        setPaneTab('result')
+        setStatus({ text: t('manualSqlUndone') + (restored.requiresReconversion ? ' · ' + t('execResultNeedsReconversion') : ''),
+          kind: restored.requiresReconversion ? '' : 'ok' })
       }
       const failedExecutionFiles = visible.filter(file => file.execStatus === 'error' && canExecuteResult(file))
       const executionScopeLabel = mode => t({
@@ -13444,7 +13500,7 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           if (event.target === event.currentTarget) resolveConfirm(false)
         },
       },
-      h('div', { className: 'hch-confirm' },
+      h('div', { className: typeof confirmRequest.sql === 'string' ? 'hch-confirm hch-confirmSql' : 'hch-confirm' },
         h('h3', { className: 'hch-confirmTitle' }, confirmRequest.title),
         confirmRequest.message
           ? h('p', { className: confirmRequest.infoOnly ? 'hch-confirmText hch-conversionErrorText' : 'hch-confirmText' }, confirmRequest.message)
@@ -13460,12 +13516,22 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
           h('button', { type: 'button', className: 'hcs-btn', onClick: () => {
             saveBlob(new Blob([confirmRequest.sqlPreview + '\n'], { type: 'text/plain;charset=utf-8' }), confirmRequest.sqlFilename)
           } }, t('exportResult'))) : null,
-        typeof confirmRequest.sql === 'string' ? h('textarea', {
-          className: 'hcs-textarea', autoFocus: true, 'aria-label': t('editResultSql'),
-          style: { width: '100%', minHeight: '30vh', resize: 'vertical' },
-          value: confirmRequest.sql, spellCheck: false,
-          onChange: event => setConfirmRequest(current => ({ ...current, sql: event.target.value })),
-        }) : null,
+        typeof confirmRequest.sql === 'string' ? h('div', { className: 'hch-confirmSqlEditor' },
+          h('pre', { className: 'hcs-highlight', 'aria-hidden': 'true' },
+            highlightSql(confirmRequest.sql, resultDialect), confirmRequest.sql.endsWith('\n') ? '\u200b' : null),
+          h('textarea', {
+            className: 'hcs-textarea hcs-textareaOverlay', autoFocus: true, 'aria-label': t('editResultSql'),
+            value: confirmRequest.sql, spellCheck: false, wrap: 'off',
+            onChange: event => setConfirmRequest(current => ({ ...current, sql: event.target.value })),
+            onScroll: event => {
+              const editor = event.currentTarget
+              const highlight = editor.previousElementSibling
+              if (highlight) {
+                highlight.scrollTop = editor.scrollTop
+                highlight.scrollLeft = editor.scrollLeft
+              }
+            },
+          })) : null,
         confirmRequest.diffPreview ? h('div', { className: 'hcs-diffList', style: { maxHeight: '38vh', overflow: 'auto' } },
           h('p', { className: 'hcs-execHint' }, t('diffStat', {
             added: confirmRequest.diffPreview.added, removed: confirmRequest.diffPreview.removed,
@@ -14876,11 +14942,13 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                     disabled: job !== null || !contextReady || !canExecuteResult(active) || !hasTarget,
                     title: !hasTarget ? t('execNoTarget')
                       : active.sourceObjectUnconfirmed ? t('sourceObjectUnconfirmed')
+                      : active.requiresReconversion ? t('execResultNeedsReconversion')
                       : hasExecutableSql(active) && resultDialectUnknown(active) ? t('execDialectUnknown')
                       : resultDialectMismatch(active, resultDialect) ? t('execDialectChanged') : t('execCurrentHint'),
                     onClick: () => executeFiles([active], 'current'),
                   }, h(StudioIcon, { name: 'play', size: 12 }), executing ? t('executing') : t('executeCurrent')),
                   h('button', { type: 'button', className: 'hcs-btn', onClick: editResultSql, disabled: !hasResult || job !== null }, h(StudioIcon, { name: 'edit', size: 12 }), t('editResultSql')),
+                  active.manualResult && h('button', { type: 'button', className: 'hcs-btn', onClick: undoManualSql, disabled: job !== null }, t('undoManualSql')),
                   h('button', { type: 'button', className: 'hcs-btn', onClick: copyResult, disabled: !hasResult }, h(StudioIcon, { name: 'copy', size: 12 }), t('copyResult')),
                   h('button', { type: 'button', className: 'hcs-btn', onClick: exportActive, disabled: !hasResult }, h(StudioIcon, { name: 'download', size: 12 }), t('exportResult')))),
               busyHere ? h('div', { className: 'hcs-loadBar' }, h('span', null)) : null,
@@ -14947,7 +15015,9 @@ th{background:#eff6ff}td{white-space:pre-wrap;overflow-wrap:anywhere}
                     className: 'hcs-paneFootStatus',
                     onClick: () => askConfirm({ title: t('convertFailed'), message: resultStatus, tone: 'neutral', infoOnly: true }),
                   }, resultStatus)
-                  : h('span', { className: 'hcs-paneFootStatus' }, resultStatus),
+                  : h('span', { className: 'hcs-paneFootStatus',
+                    title: active.requiresReconversion ? t('execResultNeedsReconversion') : resultStatus },
+                  active.requiresReconversion && !busyHere ? t('execResultNeedsReconversion') : resultStatus),
                 h('span', { className: 'hcs-dot', 'data-status': statusKind })))),
             h('footer', { className: 'hcs-statusbar' },
             h('div', { className: 'hcs-statusLeft' },
