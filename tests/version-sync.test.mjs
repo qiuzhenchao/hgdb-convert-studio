@@ -1,7 +1,7 @@
 // @ts-check
 // 版本号的唯一来源是 package.json：客户端里的字面量只是兜底，
 // host 通过 /api/hgdb-convert-studio/version 把真实版本送到设置页。
-// 这个测试保证兜底值不会再次漂移（曾经漂到 3.3.7）。
+// 这个测试保证兜底值不会再次漂移。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'

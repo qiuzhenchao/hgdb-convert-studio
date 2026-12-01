@@ -817,7 +817,7 @@ export function apply(ctx, config = {}) {
   }), 'hgdb-convert-studio: last connection test diagnostics')
 
   // 设置页「关于」里的版本号来自这里：host 读 package.json，客户端只负责显示，
-  // 避免界面里再写死一个字面量（曾经漂到 3.3.7）。
+  // 避免界面里再写死一个字面量。
   ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/version',
