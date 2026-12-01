@@ -6,7 +6,8 @@
   },
   "type": "module",
   "scripts": {
-    "check:js": "node tests/check-js.mjs"
+    "check:js": "node tests/check-js.mjs",
+    "version": "node tests/sync-version.mjs"
   },
   "devDependencies": {
     "@types/node": "22.20.1",
