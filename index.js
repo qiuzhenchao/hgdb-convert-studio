@@ -604,8 +604,39 @@ async function runSqlScript({ jar, classes, sql, url, user, password, jobId = ''
  * }}} ctx
  * @param {HostConfig} [config]
  */
+/**
+ * Reject cross-site calls to the plugin's HTTP routes. Browsers attach
+ * Sec-Fetch-Site / Origin to cross-origin requests; same-origin requests and
+ * non-browser clients (curl, the host itself) may carry neither.
+ * @param {import('node:http').IncomingMessage} req
+ */
+export const isSameOrigin = (req) => {
+  const site = req.headers['sec-fetch-site']
+  if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') return false
+  const origin = req.headers.origin
+  if (origin === undefined || origin === '') return true
+  try {
+    return new URL(origin).host === req.headers.host
+  } catch {
+    return false
+  }
+}
+
 export function apply(ctx, config = {}) {
-  ctx.effect(() => ctx.webServer.register({
+  /** @param {{ kind?: string, path: string, handler: (req: any, res: any) => unknown }} route */
+  const registerRoute = (route) => ctx.webServer.register({
+    ...route,
+    handler: (req, res) => {
+      if (!isSameOrigin(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: false, message: 'Cross-site request rejected' }))
+        return
+      }
+      return route.handler(req, res)
+    },
+  })
+
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/connection-secrets',
     handler: async (req, res) => {
@@ -636,7 +667,7 @@ export function apply(ctx, config = {}) {
   const jar = typeof config.jdbcJar === 'string' ? config.jdbcJar : DEFAULT_JAR
   const classes = typeof config.classes === 'string' ? config.classes : DEFAULT_CLASSES
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/test',
     handler: async (req, res) => {
@@ -773,7 +804,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: connection test route')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/last-test',
     handler: async (req, res) => {
@@ -785,7 +816,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: last connection test diagnostics')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/read-objects',
     handler: async (req, res) => {
@@ -880,7 +911,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: read source objects route')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/execute',
     handler: async (req, res) => {
@@ -942,7 +973,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: execute script route')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/execute-batch',
     handler: async (req, res) => {
@@ -1063,7 +1094,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: execute batch route')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/schemas',
     handler: async (req, res) => {
@@ -1117,7 +1148,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: list target schemas route')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/dependencies',
     handler: async (req, res) => {
@@ -1254,7 +1285,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: read source object dependencies route')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/job-progress',
     handler: async (req, res) => {
@@ -1287,7 +1318,7 @@ export function apply(ctx, config = {}) {
     },
   }), 'hgdb-convert-studio: job progress route')
 
-  ctx.effect(() => ctx.webServer.register({
+  ctx.effect(() => registerRoute({
     kind: 'exact',
     path: '/api/hgdb-convert-studio/cancel',
     handler: async (req, res) => {

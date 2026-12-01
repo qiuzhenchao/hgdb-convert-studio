@@ -41,8 +41,8 @@ jobs:
             exit 1
           fi
 
-      - name: Local rule regression
-        run: node --test --test-isolation=none tests/local-rules.test.mjs
+      - name: Regression
+        run: node --test --test-isolation=none tests/*.test.mjs
 
       - name: Check the publish contents
         run: |
