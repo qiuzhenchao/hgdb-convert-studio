@@ -605,9 +605,9 @@ async function runSqlScript({ jar, classes, sql, url, user, password, jobId = ''
  * @param {HostConfig} [config]
  */
 /**
- * Reject cross-site calls to the plugin's HTTP routes. Browsers attach
- * Sec-Fetch-Site / Origin to cross-origin requests; same-origin requests and
- * non-browser clients (curl, the host itself) may carry neither.
+ * Fallback Origin check for hosts without the Connection service. Browsers
+ * attach Sec-Fetch-Site / Origin to cross-origin requests; same-origin
+ * requests and non-browser clients may carry neither.
  * @param {import('node:http').IncomingMessage} req
  */
 export const isSameOrigin = (req) => {
@@ -622,11 +622,38 @@ export const isSameOrigin = (req) => {
   }
 }
 
+/**
+ * Apply the Host's Connection gate when it is mounted: Host/Origin trust plus a
+ * signed browser or API credential. Returns the rejection status, or undefined
+ * when the request may proceed.
+ * @param {{ requestRejection?: (request: unknown) => number | undefined } | undefined} connection
+ * @param {import('node:http').IncomingMessage} req
+ */
+const connectionRejection = (connection, req) => {
+  if (typeof connection?.requestRejection !== 'function') return undefined
+  try {
+    const status = connection.requestRejection(req)
+    return typeof status === 'number' ? status : undefined
+  } catch {
+    return 403
+  }
+}
+
 export function apply(ctx, config = {}) {
+  /** Optional: present when the host mounts its Connection service. */
+  const connection = ctx.get('connection')
+
   /** @param {{ kind?: string, path: string, handler: (req: any, res: any) => unknown }} route */
   const registerRoute = (route) => ctx.webServer.register({
     ...route,
     handler: (req, res) => {
+      const rejected = connectionRejection(connection, req)
+      if (rejected !== undefined) {
+        res.writeHead(rejected, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: false, message: 'Request rejected' }))
+        return
+      }
+      // Only reached when the host exposes no Connection service.
       if (!isSameOrigin(req)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ ok: false, message: 'Cross-site request rejected' }))
