@@ -1,6 +1,6 @@
 {
   "name": "dsh-hgdb-convert-studio",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "engines": {
     "dsh": ">=0.2.2-rc.5"
   },

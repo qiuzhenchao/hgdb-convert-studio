@@ -8788,7 +8788,7 @@ ${disable}`,
       return list.filter(file => keep.has(file.id))
     }
 
-    const PLUGIN_VERSION = '1.0.6' // fallback only; the host serves the real version
+    const PLUGIN_VERSION = '1.0.7' // fallback only; the host serves the real version
     let pluginVersion = PLUGIN_VERSION
     ;(function loadPluginVersion() {
       if (typeof fetch !== 'function') return
