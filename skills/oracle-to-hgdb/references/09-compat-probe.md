@@ -8,7 +8,7 @@ HGDB V9 的 Oracle 兼容能力取决于：发行版/补丁版本、兼容参数
 
 ```powershell
 # 用 psql（HGDB 自带或 PostgreSQL 客户端）
-psql "host=10.0.0.10 port=5866 dbname=testdb user=app password=***" `
+psql "host=<your-hgdb-host> port=5866 dbname=<db> user=<user> password=<password>" `
      -v ON_ERROR_STOP=0 `
      -f skills/oracle-to-hgdb/scripts/probe-hgdb.sql
 ```

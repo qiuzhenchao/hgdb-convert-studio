@@ -10,7 +10,7 @@ runInNewContext(client.replace('__convertLocally: convertLocally,', '__convertLo
   crypto: webcrypto, TextEncoder,
   window: { __ModuleLoader__: { load(value) { definition = value } } },
 })
-const { __convertLocally: convert, __regexRules: rules, executionRevision, executionDestination, canRecoverExecution } = definition.factory(() => ({}))
+const { __convertLocally: convert, __regexRules: rules, executionRevision, executionDestination, canRecoverExecution, __deps, __drop } = definition.factory(() => ({}))
 test('AI conversion only accepts collected output after the session becomes idle', async () => {
   let collect
   let calls = 0
@@ -193,6 +193,33 @@ test('execution order follows created object names inside arbitrary SQL filename
   let cycle
   planDependencyOrder([child, parent], file => file === child ? ['parent'] : ['child'], path => { cycle = path })
   assert.equal(cycle.map(file => file.id).join(','), 'child,parent,child')
+})
+test('a package body is always ordered after its package spec', () => {
+  const { planDependencyOrder } = definition.factory(() => ({})).__drop
+  const spec = { id: 'spec', name: 'PKG_ERP_PL.sql', result: 'CREATE OR REPLACE PACKAGE test.pkg_erp_pl AS\n  FUNCTION count_rows RETURN NUMBER;\nEND;\n' }
+  const body = { id: 'body', name: 'PKG_ERP_PL.sql', result: 'CREATE OR REPLACE PACKAGE BODY test.pkg_erp_pl AS\n  FUNCTION count_rows RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n  END;\nEND;\n' }
+  const unrelated = { id: 'other', name: 'OTHER.sql', result: 'CREATE TABLE other (id int);' }
+  assert.equal(planDependencyOrder([body, spec], () => []).map(file => file.id).join(','), 'spec,body')
+  const mixed = planDependencyOrder([body, unrelated, spec], () => []).map(file => file.id)
+  assert.ok(mixed.indexOf('spec') < mixed.indexOf('body'), mixed.join(','))
+  // 规范与包体在同一个文件里时不要自依赖
+  const both = { id: 'both', name: 'PKG.sql', result: 'CREATE OR REPLACE PACKAGE test.p AS END;\nCREATE OR REPLACE PACKAGE BODY test.p AS END;\n' }
+  assert.equal(planDependencyOrder([both], () => []).map(file => file.id).join(','), 'both')
+})
+test('a trigger function is unblocked by dropping its trigger first', () => {
+  const create = 'CREATE OR REPLACE FUNCTION trg_order_items_ai_fn() RETURNS trigger LANGUAGE plpgsql AS $trg$\n'
+    + 'BEGIN\n  RETURN NEW;\nEND;\n$trg$;\n'
+    + 'CREATE TRIGGER trg_order_items_ai AFTER INSERT ON public.sales_order_items FOR EACH ROW EXECUTE FUNCTION trg_order_items_ai_fn();'
+  const drops = ['DROP FUNCTION IF EXISTS trg_order_items_ai_fn();']
+  assert.deepEqual(Array.from(__drop.withTriggerFunctionDrops(drops, create, 'postgresql')), [
+    'DROP TRIGGER IF EXISTS trg_order_items_ai ON public.sales_order_items;',
+    'DROP FUNCTION IF EXISTS trg_order_items_ai_fn();',
+  ])
+  // MySQL 兼容目标不接受 DROP TRIGGER，改用 CASCADE 连触发器一起删
+  assert.deepEqual(Array.from(__drop.withTriggerFunctionDrops(drops, create, 'mysql')),
+    ['DROP FUNCTION IF EXISTS trg_order_items_ai_fn() CASCADE;'])
+  // 没有 CREATE TRIGGER 绑定时保持原样
+  assert.deepEqual(Array.from(__drop.withTriggerFunctionDrops(drops, 'CREATE TABLE t (id int);', 'postgresql')), drops)
 })
 test('execution planner handles a chain of 10,000 objects without recursive stack growth', () => {
   const { planDependencyOrder } = definition.factory(() => ({})).__drop
@@ -491,4 +518,34 @@ test('MySQL table identity, index, comments and update warning follow the target
   assert.match(mysqlCompat(source).text, /ON UPDATE CURRENT_TIMESTAMP/)
   assert.match(mysqlPg("CREATE TABLE t (note TEXT DEFAULT 'DEFAULT CURRENT_TIMESTAMP');").text,
     /DEFAULT 'DEFAULT CURRENT_TIMESTAMP'/)
+})
+test('dependency extraction ignores collection TABLE OF while still reading DDL table targets', () => {
+  const names = sql => Array.from(__deps.dependencyRefsOf(sql), item => item.name)
+  // Oracle 集合类型 CREATE TYPE x AS TABLE OF y 曾被当成 TABLE <表名>，抓出名叫 of 的假依赖
+  assert.deepEqual(names('CREATE TYPE of_list AS TABLE OF of_sale_order_v;'), [])
+  assert.deepEqual(names('CREATE TABLE of_sale_order OF of_sale_order_t;'), ['of_sale_order'])
+  assert.deepEqual(names('CREATE TABLE IF NOT EXISTS of_sale_order (id int);'), ['of_sale_order'])
+  assert.deepEqual(names('CREATE GLOBAL TEMPORARY TABLE gtt_x (id int);'), ['gtt_x'])
+  assert.deepEqual(names('DROP TABLE IF EXISTS of_sale_order;'), ['of_sale_order'])
+  assert.deepEqual(names('COMMENT ON TABLE of_sale_order IS \'x\';'), [])
+})
+test('a trigger with an OF column list still reports its target table', () => {
+  const names = sql => Array.from(__deps.dependencyRefsOf(sql), item => item.name)
+  assert.deepEqual(names('CREATE OR REPLACE TRIGGER trg BEFORE UPDATE OF status ON orders FOR EACH ROW BEGIN NULL; END;'), ['orders'])
+  assert.deepEqual(names('CREATE TRIGGER trg BEFORE INSERT OR UPDATE OF a, b ON orders FOR EACH ROW EXECUTE FUNCTION f();'), ['orders'])
+})
+test('a rebuilt object is not reported as a plain drop', () => {
+  const flags = sql => Array.from(__drop.dropRebuildFlags(sql), item => `${item.type}:${item.name}:${item.rebuild}`)
+  // 包体：删除统一写成 PACKAGE，创建是 PACKAGE BODY，类型不能直接相等比较
+  assert.deepEqual(flags(`DROP PACKAGE IF EXISTS test.pkg_erp_inv;
+CREATE OR REPLACE PACKAGE BODY test.pkg_erp_inv AS END;`), ['PACKAGE:test.pkg_erp_inv:true'])
+  // 触发器：DROP 只带触发器名（schema 前缀被去掉），CREATE 带 schema
+  assert.deepEqual(flags(`DROP TRIGGER IF EXISTS trg_erp_sret_audit ON test.sret_audit_log;
+CREATE OR REPLACE TRIGGER test.trg_erp_sret_audit BEFORE INSERT ON test.sret_audit_log FOR EACH ROW BEGIN NULL; END;`),
+  ['TRIGGER:trg_erp_sret_audit:true'])
+  // 纯删除仍然是纯删除
+  assert.deepEqual(flags('DROP TRIGGER IF EXISTS trg_x ON test.t;'), ['TRIGGER:trg_x:false'])
+  // 删一个、建另一个，不能算重建
+  assert.deepEqual(flags(`DROP TRIGGER IF EXISTS trg_x ON test.t;
+CREATE OR REPLACE TRIGGER trg_y BEFORE INSERT ON test.t FOR EACH ROW BEGIN NULL; END;`), ['TRIGGER:trg_x:false'])
 })

@@ -978,7 +978,6 @@ window.__ModuleLoader__.load({
       depsTruncated: '依赖数量超过查询上限，仅显示部分结果。部署排序不会使用这份结果。',
       depsPrefetchReview: '有 {count} 个对象的依赖需要复查：{names}',
       depsFetching: '正在读取依赖…',
-      depsStaticHint: '静态识别仅供参考；正在读取源库依赖，也可以点右上角「获取依赖」重试。',
       depsDbEmpty: '源库未返回依赖对象。',
       depsNoDeps: '该对象在源库没有依赖对象。',
       depsNoDepsHint: '源库对象字典里查不到它引用的表 / 视图 / 例程（例如一张没有任何外键的独立表）。',
@@ -988,7 +987,6 @@ window.__ModuleLoader__.load({
       depsStaticOnly: '静态识别',
       depsCountEmpty: '源库未返回依赖',
       depsNoneShort: '无依赖对象',
-      depsStaticListHint: '源库未返回依赖，下面是静态识别结果（仅供参考）。',
       depsShowDdl: '查看 DDL',
       depsHideDdl: '收起 DDL',
       depsCopyDdl: '复制 DDL',
@@ -1149,6 +1147,7 @@ window.__ModuleLoader__.load({
       connKindMysql: 'MySQL',
       connKindHgdbMysql: 'HGDB-V9-MySQL',
       connKindHgdbPostgresql: 'HGDB-V9-PostgreSQL',
+      connKindPostgresql: 'PostgreSQL',
       connKindHgdbOracle: 'HGDB-V9-Oracle',
       connSchemaForMysql: '默认 schema（库名）',
       copyResult: '复制',
@@ -1565,6 +1564,7 @@ window.__ModuleLoader__.load({
       execErrPermission: '权限不足：{detail}',
       execErrSyntax: '目标库不支持该语法：{detail}',
       execErrMissing: '依赖对象不存在：{detail}',
+      execErrMissingPackage: '目标库没有包 {name}：包体必须建在同名 PACKAGE 规范之后。请确认同名的包规范文件也在本次执行范围内、并且排在包体之前；或先在目标库创建该包。{detail}',
       pgAutonomousUnsupported: 'PG 模式无法保留 Oracle 自治事务。请重新设计独立事务边界，或使用支持该语法的 Oracle 兼容目标。',
       pgPackageNeedsRewrite: '转换结果仍包含 Oracle 包声明，需要先改写为 PG 支持的对象。',
       welcomeTaskTitle: '从一次转换任务开始',
@@ -1882,7 +1882,6 @@ window.__ModuleLoader__.load({
       depsTruncated: 'Dependencies exceeded the query limit. Only partial results are shown and excluded from deployment ordering.',
       depsPrefetchReview: 'Review dependencies for {count} object(s): {names}',
       depsFetching: 'Reading dependencies…',
-      depsStaticHint: 'Static detection only; reading dependencies from the source now, or click “Get dependencies” to retry.',
       depsDbEmpty: 'The source returned no dependencies.',
       depsNoDeps: 'This object has no dependencies in the source.',
       depsNoDepsHint: 'The source catalog lists nothing it references (for example a standalone table without foreign keys).',
@@ -1892,7 +1891,6 @@ window.__ModuleLoader__.load({
       depsStaticOnly: 'Static guess',
       depsCountEmpty: 'Source returned none',
       depsNoneShort: 'No dependencies',
-      depsStaticListHint: 'The source returned no dependencies; the list below is static detection only.',
       depsShowDdl: 'Show DDL',
       depsHideDdl: 'Hide DDL',
       depsCopyDdl: 'Copy DDL',
@@ -2053,6 +2051,7 @@ window.__ModuleLoader__.load({
       connKindMysql: 'MySQL',
       connKindHgdbMysql: 'HGDB-V9-MySQL',
       connKindHgdbPostgresql: 'HGDB-V9-PostgreSQL',
+      connKindPostgresql: 'PostgreSQL',
       connKindHgdbOracle: 'HGDB-V9-Oracle',
       connSchemaForMysql: 'Default schema (database)',
       copyResult: 'Copy',
@@ -2470,6 +2469,7 @@ window.__ModuleLoader__.load({
       execErrPermission: 'Permission denied: {detail}',
       execErrSyntax: 'The target rejected this syntax: {detail}',
       execErrMissing: 'A dependency is missing: {detail}',
+      execErrMissingPackage: 'Package {name} does not exist on the target: a package body has to follow its PACKAGE spec. Make sure the spec file is in this batch and runs before the body, or create the package first. {detail}',
       pgAutonomousUnsupported: 'PG mode cannot preserve Oracle autonomous transactions. Redesign the independent transaction boundary or use an Oracle-compatible target that supports it.',
       pgPackageNeedsRewrite: 'The result still declares an Oracle package. Rewrite it into objects supported by PG.',
       welcomeTaskTitle: 'Start with a conversion task',
@@ -3311,10 +3311,10 @@ window.__ModuleLoader__.load({
 .hcs-fileStatus i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .hcs-fileExec { display: grid; flex: none; place-items: center; width: 14px; height: 14px; border: 0; border-radius: 50%; background: color-mix(in srgb, var(--dsw-alias-label-secondary) 62%, transparent); color: #ffffff; transition: background .15s ease, color .15s ease, transform .12s ease; }
 .hcs-fileExec svg { transform: translateX(.3px); }
-.hcs-fileExec[data-status='ok'] { background: #10b981; }
+.hcs-fileExec[data-status='ok'] { background: #059669; }
 .hcs-fileExec[data-status='error'] { background: #dc2626; }
 .hcs-fileExec[data-status='unknown'] { background: #a16207; }
-.hcs-fileExec[data-status='deleted'] { background: #b0543a; }
+.hcs-fileExec[data-status='deleted'] { background: #64748b; }
 .hcs-fileExec[data-status='difference'] { background: #a16207; }
 .hcs-fileExec[data-status='running'] { background: var(--hcs-brand); animation: hcs-execPulse 1.1s ease-in-out infinite; }
 @keyframes hcs-execPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(230, 117, 42, 0.45); } 50% { box-shadow: 0 0 0 3px rgba(230, 117, 42, 0.18); } }
@@ -3334,7 +3334,8 @@ window.__ModuleLoader__.load({
 .hcs-fileNameInput { flex: 1; min-width: 0; height: 22px; padding: 0 6px; border: 1px solid var(--hcs-brand); border-radius: 6px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--hcs-brand) 16%, transparent); }
 .hcs-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
 .hcs-menu { position: fixed; z-index: 60; display: flex; flex-direction: column; min-width: 116px; padding: 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); box-shadow: 0 10px 28px color-mix(in srgb, var(--dsw-alias-label-primary) 14%, transparent); }
-.hcs-menuItem { width: 100%; padding: 6px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.hcs-menuItem { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.hcs-menuItem svg { flex: none; color: var(--dsw-alias-label-secondary); }
 .hcs-menuItem:hover { background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2)); }
 .hcs-menuItem:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
 .hcs-dot[data-status='ok'] { background: var(--dsw-alias-state-success-primary); }
@@ -3387,13 +3388,26 @@ button.hcs-groupHead { font-family: inherit; text-align: left; border: 0; }
 .hcs-chipLabel { flex: 1 1 auto; min-width: 0; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 .hcs-chipCaret { flex: none; color: var(--dsw-alias-label-secondary); font-size: 9px; line-height: 1; transform: translateY(-1px); }
 .hcs-chipBtn[data-open='true'] .hcs-chipCaret { transform: translateY(-1px) rotate(180deg); }
-.hcs-chipMenu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 40; display: flex; flex-direction: column; gap: 1px; min-width: 100%; max-height: 240px; padding: 4px; overflow: auto; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base)); box-shadow: 0 12px 28px rgba(36, 27, 21, 0.16); }
+.hcs-chipMenu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 40; display: flex; flex-direction: column; gap: 1px; min-width: 100%; max-height: min(58vh, 360px); padding: 4px; overflow-y: auto; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base)); box-shadow: 0 12px 28px rgba(36, 27, 21, 0.16); scrollbar-width: thin; }
 .hcs-chipItem { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; text-align: left; white-space: nowrap; cursor: pointer; }
 .hcs-chipItem:hover { background: color-mix(in srgb, var(--hcs-brand) 9%, transparent); }
 .hcs-chipItem[aria-selected='true'] { background: color-mix(in srgb, var(--hcs-brand) 14%, transparent); color: var(--hcs-brand-ink); font-weight: 600; }
 .hcs-chipItem:disabled { opacity: .42; cursor: not-allowed; background: transparent; }
 .hcs-chipItem svg { flex: none; color: var(--hcs-brand-ink); }
 .hcs-chipDot { flex: none; width: 11px; height: 1px; }
+.hcs-chipItem .hcs-chipIcon { display: grid; flex: none; place-items: center; width: auto; min-width: 16px; color: var(--dsw-alias-label-secondary); }
+.hcs-chipItem .hcs-chipIcon svg { color: inherit; }
+.hcs-brandLogo { display: block; flex: none; line-height: 0; }
+.hcs-brandLogo img { display: block; width: auto; }
+.hcs-brandLogo .hcs-brandLogoOnDark { display: none; }
+.hcs-app[data-theme='dark'] .hcs-brandLogo .hcs-brandLogoInk,
+.hch-selectMenu[data-theme='dark'] .hcs-brandLogo .hcs-brandLogoInk { display: none; }
+.hcs-app[data-theme='dark'] .hcs-brandLogo .hcs-brandLogoOnDark,
+.hch-selectMenu[data-theme='dark'] .hcs-brandLogo .hcs-brandLogoOnDark { display: block; }
+.hcs-chipItem .hcs-chipCheck { display: grid; flex: none; place-items: center; margin-left: auto; color: var(--hcs-brand-ink); }
+.hcs-chipItem .hcs-chipCheck svg { color: inherit; }
+.hcs-chipItemText { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.hcs-chipLabelGroup { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .hcs-readBtn { display: grid; flex: none; place-items: center; width: 30px; height: 30px; padding: 0; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-secondary); cursor: pointer; transition: border-color .15s ease, background .15s ease, color .15s ease, transform .12s ease; }
 .hcs-readBtn:hover:not(:disabled) { border-color: color-mix(in srgb, var(--hcs-brand) 42%, transparent); background: color-mix(in srgb, var(--hcs-brand) 8%, transparent); color: var(--hcs-brand-ink); }
 .hcs-readBtn:active:not(:disabled) { transform: translateY(1px); }
@@ -3578,15 +3592,15 @@ button.hcs-paneFootStatus { padding: 0; border: 0; background: none; color: inhe
 .hcs-execHint { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 10.5px; line-height: 1.6; }
 .hcs-deps { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; padding: 8px 10px; }
 .hcs-depsList { display: flex; flex-direction: column; gap: 2px; }
-.hcs-depsRow { display: grid; grid-template-columns: 18px minmax(0, 1fr) 92px 54px; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; }
+.hcs-depsRow { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; row-gap: 4px; box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; }
 .hcs-depsRow:hover { border-color: color-mix(in srgb, var(--hcs-brand) 26%, transparent); background: color-mix(in srgb, var(--hcs-brand) 7%, transparent); }
 .hcs-depsRow[data-status='missing'] { cursor: default; }
 .hcs-depsRow[data-status='missing']:hover { border-color: transparent; background: transparent; }
-.hcs-depsIcon { display: grid; place-items: center; color: color-mix(in srgb, var(--hcs-brand-ink) 72%, var(--dsw-alias-label-secondary)); }
+.hcs-depsIcon { flex: none; display: grid; place-items: center; color: color-mix(in srgb, var(--hcs-brand-ink) 72%, var(--dsw-alias-label-secondary)); }
 .hcs-depsRow[data-status='missing'] .hcs-depsIcon { color: var(--dsw-alias-label-secondary); opacity: .7; }
-.hcs-depsName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 11px; }
-.hcs-depsType { overflow: hidden; color: var(--dsw-alias-label-secondary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.hcs-depsStatus { justify-self: end; padding: 0 6px; border-radius: 999px; font-size: 9px; line-height: 16px; }
+.hcs-depsName { flex: 1 1 110px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 11px; }
+.hcs-depsType { flex: none; color: var(--dsw-alias-label-secondary); font-size: 10px; white-space: nowrap; }
+.hcs-depsStatus { flex: none; margin-left: auto; padding: 0 6px; border-radius: 999px; font-size: 9px; line-height: 16px; }
 .hcs-depsRow[data-status='loaded'] .hcs-depsStatus { background: color-mix(in srgb, #10b981 16%, transparent); color: #047857; }
 .hcs-depsRow[data-status='missing'] .hcs-depsStatus { background: color-mix(in srgb, #d97706 16%, transparent); color: #b45309; }
 .hcs-depsHint { margin: 2px 0 0; color: var(--dsw-alias-label-secondary); font-size: 10px; line-height: 1.6; }
@@ -3601,14 +3615,13 @@ button.hcs-paneFootStatus { padding: 0; border: 0; background: none; color: inhe
 .hcs-depsCount { margin-left: auto; color: var(--dsw-alias-label-secondary); font-size: 10.5px; }
 .hcs-depsError { margin: 0; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, #dc2626 9%, transparent); color: #b91c1c; font-size: 11px; line-height: 1.55; word-break: break-word; }
 .hcs-depsItem { display: flex; flex-direction: column; }
-.hcs-depsRow { grid-template-columns: 18px minmax(0, 1fr) 92px 78px 64px 20px; }
 .hcs-depsRow[role='button'] { cursor: pointer; }
 .hcs-depsRow[role='button']:focus-visible { outline: 2px solid color-mix(in srgb, var(--hcs-brand) 45%, transparent); outline-offset: -1px; }
-.hcs-depsJump { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; }
+.hcs-depsJump { flex: none; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; }
 button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%, transparent); color: var(--hcs-brand-ink); }
-.hcs-depsDdlBtn { justify-self: end; color: var(--hcs-brand-ink); font-size: 9.5px; white-space: nowrap; }
+.hcs-depsDdlBtn { flex: none; color: var(--hcs-brand-ink); font-size: 9.5px; white-space: nowrap; }
 .hcs-depsRow[data-status='remote'] .hcs-depsDdlBtn { color: var(--hcs-brand-ink); }
-.hcs-depsDdl { max-height: 220px; margin: 2px 0 6px 18px; padding: 8px 10px; overflow: auto; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: color-mix(in srgb, var(--hcs-brand) 4%, transparent); color: var(--dsw-alias-label-primary); font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 10.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.hcs-depsDdl { flex: 1 0 100%; max-height: 220px; margin: 2px 0 6px; padding: 8px 10px; overflow: auto; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: color-mix(in srgb, var(--hcs-brand) 4%, transparent); color: var(--dsw-alias-label-primary); font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 10.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
 .hcs-depsRow[data-status='remote'] .hcs-depsStatus { background: color-mix(in srgb, var(--hcs-brand) 14%, transparent); color: var(--hcs-brand-ink); }
 .hcs-select, .hcs-input { box-sizing: border-box; height: 26px; padding: 0 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; outline: none; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: 11.5px; }
 .hcs-input { width: 120px; }
@@ -3623,7 +3636,11 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
 .hcs-statusText[data-kind='error'] { color: var(--dsw-alias-state-error-primary); }
 .hcs-conn { display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; }
 .hcs-connMain { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
-.hcs-connName { font-size: 14px; font-weight: 600; }
+.hcs-connName { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
+.hcs-connName svg, .hcs-connName img { flex: none; }
+.hch-pageRowHead { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.hch-pageRowHead svg, .hch-pageRowHead img { flex: none; }
+.hch-pageRowHead .hch-pageRowTitle { flex: 1 1 auto; min-width: 0; }
 .hcs-connMeta { color: var(--dsw-alias-label-secondary); font-size: 12.5px; overflow-wrap: anywhere; }
 .hcs-connActions { display: flex; flex: none; gap: 2px; }
 .hch-wizard.hcs-connDialog { position: relative; width: min(620px, 100%); }
@@ -4058,7 +4075,14 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
 .hch-confirmSqlEditor .hcs-highlight, .hch-confirmSqlEditor .hcs-textarea.hcs-textareaOverlay { position: absolute; inset: 0; width: 100%; height: 100%; overflow: scroll; white-space: pre; }
 .hch-confirmSqlEditor .hcs-highlight { scrollbar-color: transparent transparent; }
 .hch-confirmSqlEditor .sql-kw { font-weight: inherit; }
-.hch-confirmText { margin: 8px 0 0; color: #b8aea3; font-size: 12px; line-height: 1.65; }
+.hch-confirmText { margin: 8px 0 0; color: #b8aea3; font-size: 12px; line-height: 1.65; white-space: pre-line; }
+/* 执行前复核列表：按「文件名 + 若干条说明」竖排，不要复用规则页那张 5 列网格。 */
+.hch-confirmReview { display: flex; flex-direction: column; gap: 8px; max-height: 32vh; margin-top: 12px; padding-right: 4px; overflow-y: auto; }
+.hch-confirmReviewItem { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
+.hch-confirmReviewItem > .hcs-btn { align-self: flex-start; max-width: 100%; height: auto; min-height: 26px; padding: 3px 8px; font-size: 11.5px; line-height: 1.4; text-align: left; white-space: normal; word-break: break-all; }
+.hch-confirmReview p { margin: 0; font-size: 11.5px; line-height: 1.6; overflow-wrap: anywhere; }
+.hch-confirmReview .hcs-execError { white-space: pre-line; }
+.hch-confirmReview code { padding: 0 4px; border-radius: 4px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent); font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 11px; }
 .hch-cleanupOptions { display: grid; gap: 8px; margin-top: 14px; }
 .hch-cleanupOption { display: flex; align-items: flex-start; gap: 9px; padding: 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; }
 .hch-cleanupOption input { accent-color: var(--hcs-brand); }
@@ -4266,11 +4290,13 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
 .hch-select option { background: #221812; color: #f7f2ea; }
 .hch-selectWrap { position: relative; width: 100%; }
 .hch-selectBtn { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding-right: 10px; background-image: none; text-align: left; cursor: pointer; }
-.hch-selectValue { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hch-selectValue { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hch-selectArrow { flex: none; width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid #b8aea3; }
 .hch-selectMenu { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 120; max-height: 260px; padding: 4px; border: 1px solid rgba(221, 163, 124, 0.3); border-radius: 10px; background: #221812; box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55); overflow: auto; }
 .hch-selectMenu[data-up='true'] { top: auto; bottom: calc(100% + 4px); }
-.hch-selectOption { display: block; width: 100%; padding: 8px 9px; border: 0; border-radius: 8px; background: transparent; color: #f1eae5; font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hch-selectOption { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 9px; border: 0; border-radius: 8px; background: transparent; color: #f1eae5; font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; }
+.hch-selectOption svg, .hch-selectOption img { flex: none; }
+.hch-selectOptionLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .hch-selectOption:hover, .hch-selectOption[data-selected='true'] { background: rgba(241, 135, 64, 0.18); color: #ffffff; }
 .hch-selectMenu[data-theme='light'] { border-color: #e8e7e3; background: #ffffff; box-shadow: 0 18px 44px rgba(36, 27, 21, 0.16); }
 .hch-selectMenu[data-theme='light'] .hch-selectOption { color: #1c1917; }
@@ -6057,6 +6083,76 @@ ${disable}`,
       })
     }
 
+    /**
+     * 标记每条 DROP 是否属于「先删后建」的重建。
+     * 重建的删除不需要人工确认（对象马上会被同一条脚本重建），只有真正的纯删除才提示。
+     * 判定必须容忍目标库的写法差异，否则重建会被误判成纯删除：
+     * - DROP TRIGGER 只带触发器名，而 CREATE 可能写成 schema.trigger；
+     * - 包体的创建是 CREATE PACKAGE BODY，删除统一写成 DROP PACKAGE。
+     */
+    function dropRebuildFlags(sql) {
+      const objectType = type => {
+        const normalized = String(type ?? '').toUpperCase().replace(/\s+/g, ' ').trim()
+        if (normalized === 'PACKAGE BODY') return 'PACKAGE'
+        return normalized === 'UNIQUE INDEX' ? 'INDEX' : normalized
+      }
+      const objectParts = value => (String(value ?? '').match(/"[^"]+"|`[^`]+`|[\w$]+/g) ?? [])
+        .map(part => part.length > 1 && (part[0] === '"' || part[0] === '`') ? part.slice(1, -1) : part)
+        .map(part => part.toLowerCase())
+      const sameObject = (left, right) => {
+        const a = objectParts(left)
+        const b = objectParts(right)
+        if (a.length === 0 || b.length === 0 || a.at(-1) !== b.at(-1)) return false
+        // 只有一侧带 schema 时按对象名比较（DROP TRIGGER 会丢掉 schema 前缀）
+        return a.length === 1 || b.length === 1 || a.slice(0, -1).join('.') === b.slice(0, -1).join('.')
+      }
+      const definitions = localSqlTreeGroups(sql)
+      return executionDropImpact(sql).map(drop => ({
+        ...drop,
+        rebuild: definitions.some(([type, items]) => objectType(type) === objectType(drop.type)
+          && items.some(item => sameObject(item.name, drop.name))),
+      }))
+    }
+
+    /**
+     * 触发器函数被同文件的 CREATE TRIGGER 依赖，只删函数会被目标库拒绝：
+     * cannot drop function ... because other objects depend on it。
+     * 删除阶段补一步：PG 目标先删触发器再删函数；MySQL 兼容目标不接受 DROP TRIGGER，
+     * 改用 CASCADE 把触发器一起删掉（随后同一条脚本会重建两者）。
+     */
+    function withTriggerFunctionDrops(drops, createSql, dialect) {
+      if (!Array.isArray(drops) || drops.length === 0) return drops
+      const bindings = pgTriggerBindings(createSql)
+      if (bindings.length === 0) return drops
+      const identifierKey = value => (String(value ?? '').match(/"[^"]+"|`[^`]+`|[\w$]+/g) ?? [])
+        .map(part => part.length > 1 && (part[0] === '"' || part[0] === '`') ? part.slice(1, -1) : part)
+        .join('.').toLowerCase()
+      const byRoutine = new Map()
+      for (const binding of bindings) {
+        const key = identifierKey(binding.routine)
+        if (!byRoutine.has(key)) byRoutine.set(key, binding)
+      }
+      const functionDrop = new RegExp('^DROP\\s+(?:FUNCTION|PROCEDURE)\\s+IF\\s+EXISTS\\s+(' + DROP_NAME + ')', 'i')
+      const existing = new Set(drops.map(drop => String(drop).trim().toLowerCase()))
+      const result = []
+      for (const drop of drops) {
+        const match = functionDrop.exec(String(drop).trim())
+        const binding = match === null ? undefined : byRoutine.get(identifierKey(match[1]))
+        if (binding === undefined) {
+          result.push(drop)
+          continue
+        }
+        if (dialect === 'mysql') {
+          result.push(String(drop).replace(/;\s*$/, ' CASCADE;'))
+        } else {
+          const triggerDrop = `DROP TRIGGER IF EXISTS ${binding.name} ON ${binding.table};`
+          if (!existing.has(triggerDrop.toLowerCase())) result.push(triggerDrop)
+          result.push(drop)
+        }
+      }
+      return result
+    }
+
     function deploymentExpectations(sql) {
       const identifier = '(?:"(?:[^"]|"")+"|`[^`]+`|[A-Za-z_][\\w$]*)'
       const masked = splitSql(sql).map(part => part.kind === 'code' ? part.text : ' '.repeat(part.text.length)).join('')
@@ -6753,9 +6849,33 @@ ${disable}`,
         }
       }
       const dependsOn = new Map()
+      // 包体只能建在同名包规范之后。包和包体通常是两个文件，
+      // 而“引用表 / 视图 / 例程”的静态依赖识别不到这层关系，必须单独补一条边。
+      const packageSpecs = new Map()
+      for (const file of list) {
+        for (const [type, items] of localSqlTreeGroups(String(file.result ?? ''))) {
+          if (type !== 'PACKAGE') continue
+          for (const item of items) {
+            const key = nameOf(item.name)
+            if (key !== '' && !packageSpecs.has(key)) packageSpecs.set(key, file)
+          }
+        }
+      }
+      const impliedDeps = new Map()
+      for (const file of list) {
+        const specs = new Set()
+        for (const [type, items] of localSqlTreeGroups(String(file.result ?? ''))) {
+          if (type !== 'PACKAGE BODY') continue
+          for (const item of items) {
+            const spec = packageSpecs.get(nameOf(item.name))
+            if (spec !== undefined && spec !== file) specs.add(spec)
+          }
+        }
+        impliedDeps.set(file, specs)
+      }
       for (const file of list) {
         const deps = typeof depsOf === 'function' ? depsOf(file) : []
-        const dependencies = new Set()
+        const dependencies = new Set(typeof impliedDeps.get(file) === 'object' ? impliedDeps.get(file) : [])
         for (const dep of Array.isArray(deps) ? deps : []) {
           const candidates = owners.get(nameOf(dep))
           if (candidates?.length === 1 && candidates[0] !== file) dependencies.add(candidates[0])
@@ -7142,10 +7262,18 @@ ${disable}`,
         new RegExp('\\b(?:FROM|JOIN|REFERENCES)\\s+(' + ident + ')', 'gi'),
         // INSERT INTO / REPLACE INTO / MERGE INTO
         new RegExp('\\b(?:INSERT|REPLACE|MERGE)\\s+(?:IGNORE\\s+)?INTO\\s+(' + ident + ')', 'gi'),
-        // CREATE [TEMPORARY] TABLE / DROP TABLE / TRUNCATE TABLE
-        new RegExp('\\bTABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+|IF\\s+EXISTS\\s+)?(' + ident + ')', 'gi'),
+        // CREATE / DROP / ALTER / TRUNCATE TABLE：必须以 DDL 动词开头。
+        // 不能只看到 TABLE 就取后面的名字：`CREATE TYPE x AS TABLE OF y` 的
+        // `TABLE OF` 会被当成 `TABLE <表名>`，抓出名叫 of 的假依赖。
+        new RegExp('\\b(?:CREATE|DROP|ALTER|TRUNCATE)\\s+(?:OR\\s+REPLACE\\s+)?(?:GLOBAL\\s+|LOCAL\\s+)?'
+          + '(?:TEMPORARY\\s+|TEMP\\s+|UNLOGGED\\s+|FOREIGN\\s+)?TABLE\\s+'
+          + '(?:IF\\s+NOT\\s+EXISTS\\s+|IF\\s+EXISTS\\s+)?(' + ident + ')', 'gi'),
+        // 触发器：事件和 ON 之间可能还有 `OF col1, col2` 列清单，
+        // 例如 BEFORE UPDATE OF status ON orders，不能直接要求紧跟 ON。
         new RegExp('\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?TRIGGER\\s+' + ident
-          + '\\s+(?:BEFORE|AFTER|INSTEAD\\s+OF)\\s+(?:INSERT|UPDATE|DELETE)(?:\\s+OR\\s+(?:INSERT|UPDATE|DELETE))*\\s+ON\\s+(' + ident + ')', 'gi'),
+          + '\\s+(?:BEFORE|AFTER|INSTEAD\\s+OF)\\s+(?:INSERT|UPDATE|DELETE)(?:\\s+OR\\s+(?:INSERT|UPDATE|DELETE))*'
+          + '(?:\\s+OF\\s+(?:"[^"]+"|[A-Za-z_][\\w$]*)(?:\\s*,\\s*(?:"[^"]+"|[A-Za-z_][\\w$]*))*)?'
+          + '\\s+ON\\s+(' + ident + ')', 'gi'),
         // CALL proc(...)
         new RegExp('\\bCALL\\s+(' + ident + ')', 'gi'),
         new RegExp('\\bCREATE\\s+DOMAIN\\s+' + ident + '\\s+AS\\s+(' + ident + ')', 'gi'),
@@ -8600,7 +8728,8 @@ ${disable}`,
       if (engine === 'oracle') return 'Oracle'
       if (engine === 'mysql') return 'MySQL'
       if (engine === 'sqlserver') return 'SQL Server'
-      if (engine === 'hgdb' || engine === 'postgresql') return 'HGDB-V9-PostgreSQL'
+      if (engine === 'postgresql') return 'PostgreSQL'
+      if (engine === 'hgdb') return 'HGDB-V9-PostgreSQL'
       if (engine === 'hgdb-oracle') return 'HGDB-V9-Oracle'
       if (engine === 'hgdb-mysql') return 'HGDB-V9-MySQL'
       return engine
@@ -8656,7 +8785,7 @@ ${disable}`,
       return list.filter(file => keep.has(file.id))
     }
 
-    const PLUGIN_VERSION = '1.0.5' // fallback only; the host serves the real version
+    const PLUGIN_VERSION = '1.0.6' // fallback only; the host serves the real version
     let pluginVersion = PLUGIN_VERSION
     ;(function loadPluginVersion() {
       if (typeof fetch !== 'function') return
@@ -8812,6 +8941,80 @@ ${disable}`,
       }, shapes.map((d, index) => h('path', { key: index, d })))
     }
 
+    /** 瀚高字标（去底、2x 高度内联）：HGDB 各形态统一用它。 */
+    /** highgo 字标：透明底，浅色主题用深色笔画，深色主题用浅色笔画。 */
+    const HGDB_LOGO = "data:image/png;base64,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"
+    const HGDB_LOGO_ON_DARK = "data:image/png;base64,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"
+
+    /**
+     * 数据库品牌标识：内联单色路径 + 品牌色，不额外请求资源。
+     * Oracle 用官方圆环、SQL Server 用叠层；MySQL / PostgreSQL 用官方单色图形；
+     * HGDB 用厂商字标位图（见 HGDB_LOGO）。
+     */
+    const BRAND_MARKS = {
+      oracle: {
+        color: '#C74634',
+        fillRule: 'evenodd',
+        paths: ['M12 4.6c-5.5 0-9.9 3.3-9.9 7.4s4.4 7.4 9.9 7.4 9.9-3.3 9.9-7.4-4.4-7.4-9.9-7.4zm0 4.1c3.6 0 6.5 1.5 6.5 3.3s-2.9 3.3-6.5 3.3-6.5-1.5-6.5-3.3 2.9-3.3 6.5-3.3z'],
+      },
+      sqlserver: {
+        color: '#CC2927',
+        paths: [
+          'M12 3.4c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3z',
+          'M4 8.6c1.4 1.4 4.4 2.4 8 2.4s6.6-1 8-2.4v1.9c0 1.7-3.6 3-8 3s-8-1.3-8-3z',
+          'M4 13.6c1.4 1.4 4.4 2.4 8 2.4s6.6-1 8-2.4v2c0 1.7-3.6 3-8 3s-8-1.3-8-3z',
+        ],
+      },
+      /* HGDB 用厂商字标位图（HGDB_LOGO），这里不再需要路径。 */
+      /* PostgreSQL 大象（Simple Icons，CC0）。 */
+      postgresql: {
+        color: '#4169E1',
+        paths: ['M23.5594 14.7228a.5269.5269 0 0 0-.0563-.1191c-.139-.2632-.4768-.3418-1.0074-.2321-1.6533.3411-2.2935.1312-2.5256-.0191 1.342-2.0482 2.445-4.522 3.0411-6.8297.2714-1.0507.7982-3.5237.1222-4.7316a1.5641 1.5641 0 0 0-.1509-.235C21.6931.9086 19.8007.0248 17.5099.0005c-1.4947-.0158-2.7705.3461-3.1161.4794a9.449 9.449 0 0 0-.5159-.0816 8.044 8.044 0 0 0-1.3114-.1278c-1.1822-.0184-2.2038.2642-3.0498.8406-.8573-.3211-4.7888-1.645-7.2219.0788C.9359 2.1526.3086 3.8733.4302 6.3043c.0409.818.5069 3.334 1.2423 5.7436.4598 1.5065.9387 2.7019 1.4334 3.582.553.9942 1.1259 1.5933 1.7143 1.7895.4474.1491 1.1327.1441 1.8581-.7279.8012-.9635 1.5903-1.8258 1.9446-2.2069.4351.2355.9064.3625 1.39.3772a.0569.0569 0 0 0 .0004.0041 11.0312 11.0312 0 0 0-.2472.3054c-.3389.4302-.4094.5197-1.5002.7443-.3102.064-1.1344.2339-1.1464.8115-.0025.1224.0329.2309.0919.3268.2269.4231.9216.6097 1.015.6331 1.3345.3335 2.5044.092 3.3714-.6787-.017 2.231.0775 4.4174.3454 5.0874.2212.5529.7618 1.9045 2.4692 1.9043.2505 0 .5263-.0291.8296-.0941 1.7819-.3821 2.5557-1.1696 2.855-2.9059.1503-.8707.4016-2.8753.5388-4.1012.0169-.0703.0357-.1207.057-.1362.0007-.0005.0697-.0471.4272.0307a.3673.3673 0 0 0 .0443.0068l.2539.0223.0149.001c.8468.0384 1.9114-.1426 2.5312-.4308.6438-.2988 1.8057-1.0323 1.5951-1.6698zM2.371 11.8765c-.7435-2.4358-1.1779-4.8851-1.2123-5.5719-.1086-2.1714.4171-3.6829 1.5623-4.4927 1.8367-1.2986 4.8398-.5408 6.108-.13-.0032.0032-.0066.0061-.0098.0094-2.0238 2.044-1.9758 5.536-1.9708 5.7495-.0002.0823.0066.1989.0162.3593.0348.5873.0996 1.6804-.0735 2.9184-.1609 1.1504.1937 2.2764.9728 3.0892.0806.0841.1648.1631.2518.2374-.3468.3714-1.1004 1.1926-1.9025 2.1576-.5677.6825-.9597.5517-1.0886.5087-.3919-.1307-.813-.5871-1.2381-1.3223-.4796-.839-.9635-2.0317-1.4155-3.5126zm6.0072 5.0871c-.1711-.0428-.3271-.1132-.4322-.1772.0889-.0394.2374-.0902.4833-.1409 1.2833-.2641 1.4815-.4506 1.9143-1.0002.0992-.126.2116-.2687.3673-.4426a.3549.3549 0 0 0 .0737-.1298c.1708-.1513.2724-.1099.4369-.0417.156.0646.3078.26.3695.4752.0291.1016.0619.2945-.0452.4444-.9043 1.2658-2.2216 1.2494-3.1676 1.0128zm2.094-3.988-.0525.141c-.133.3566-.2567.6881-.3334 1.003-.6674-.0021-1.3168-.2872-1.8105-.8024-.6279-.6551-.9131-1.5664-.7825-2.5004.1828-1.3079.1153-2.4468.079-3.0586-.005-.0857-.0095-.1607-.0122-.2199.2957-.2621 1.6659-.9962 2.6429-.7724.4459.1022.7176.4057.8305.928.5846 2.7038.0774 3.8307-.3302 4.7363-.084.1866-.1633.3629-.2311.5454zm7.3637 4.5725c-.0169.1768-.0358.376-.0618.5959l-.146.4383a.3547.3547 0 0 0-.0182.1077c-.0059.4747-.054.6489-.115.8693-.0634.2292-.1353.4891-.1794 1.0575-.11 1.4143-.8782 2.2267-2.4172 2.5565-1.5155.3251-1.7843-.4968-2.0212-1.2217a6.5824 6.5824 0 0 0-.0769-.2266c-.2154-.5858-.1911-1.4119-.1574-2.5551.0165-.5612-.0249-1.9013-.3302-2.6462.0044-.2932.0106-.5909.019-.8918a.3529.3529 0 0 0-.0153-.1126 1.4927 1.4927 0 0 0-.0439-.208c-.1226-.4283-.4213-.7866-.7797-.9351-.1424-.059-.4038-.1672-.7178-.0869.067-.276.1831-.5875.309-.9249l.0529-.142c.0595-.16.134-.3257.213-.5012.4265-.9476 1.0106-2.2453.3766-5.1772-.2374-1.0981-1.0304-1.6343-2.2324-1.5098-.7207.0746-1.3799.3654-1.7088.5321a5.6716 5.6716 0 0 0-.1958.1041c.0918-1.1064.4386-3.1741 1.7357-4.4823a4.0306 4.0306 0 0 1 .3033-.276.3532.3532 0 0 0 .1447-.0644c.7524-.5706 1.6945-.8506 2.802-.8325.4091.0067.8017.0339 1.1742.081 1.939.3544 3.2439 1.4468 4.0359 2.3827.8143.9623 1.2552 1.9315 1.4312 2.4543-1.3232-.1346-2.2234.1268-2.6797.779-.9926 1.4189.543 4.1729 1.2811 5.4964.1353.2426.2522.4522.2889.5413.2403.5825.5515.9713.7787 1.2552.0696.087.1372.1714.1885.245-.4008.1155-1.1208.3825-1.0552 1.717-.0123.1563-.0423.4469-.0834.8148-.0461.2077-.0702.4603-.0994.7662zm.8905-1.6211c-.0405-.8316.2691-.9185.5967-1.0105a2.8566 2.8566 0 0 0 .135-.0406 1.202 1.202 0 0 0 .1342.103c.5703.3765 1.5823.4213 3.0068.1344-.2016.1769-.5189.3994-.9533.6011-.4098.1903-1.0957.333-1.7473.3636-.7197.0336-1.0859-.0807-1.1721-.151zm.5695-9.2712c-.0059.3508-.0542.6692-.1054 1.0017-.055.3576-.112.7274-.1264 1.1762-.0142.4368.0404.8909.0932 1.3301.1066.887.216 1.8003-.2075 2.7014a3.5272 3.5272 0 0 1-.1876-.3856c-.0527-.1276-.1669-.3326-.3251-.6162-.6156-1.1041-2.0574-3.6896-1.3193-4.7446.3795-.5427 1.3408-.5661 2.1781-.463zm.2284 7.0137a12.3762 12.3762 0 0 0-.0853-.1074l-.0355-.0444c.7262-1.1995.5842-2.3862.4578-3.4385-.0519-.4318-.1009-.8396-.0885-1.2226.0129-.4061.0666-.7543.1185-1.0911.0639-.415.1288-.8443.1109-1.3505.0134-.0531.0188-.1158.0118-.1902-.0457-.4855-.5999-1.938-1.7294-3.253-.6076-.7073-1.4896-1.4972-2.6889-2.0395.5251-.1066 1.2328-.2035 2.0244-.1859 2.0515.0456 3.6746.8135 4.8242 2.2824a.908.908 0 0 1 .0667.1002c.7231 1.3556-.2762 6.2751-2.9867 10.5405zm-8.8166-6.1162c-.025.1794-.3089.4225-.6211.4225a.5821.5821 0 0 1-.0809-.0056c-.1873-.026-.3765-.144-.5059-.3156-.0458-.0605-.1203-.178-.1055-.2844.0055-.0401.0261-.0985.0925-.1488.1182-.0894.3518-.1226.6096-.0867.3163.0441.6426.1938.6113.4186zm7.9305-.4114c.0111.0792-.049.201-.1531.3102-.0683.0717-.212.1961-.4079.2232a.5456.5456 0 0 1-.075.0052c-.2935 0-.5414-.2344-.5607-.3717-.024-.1765.2641-.3106.5611-.352.297-.0414.6111.0088.6356.1851z'],
+      },
+      /* MySQL 海豚字标（Simple Icons，CC0）。 */
+      mysql: {
+        color: '#4479A1',
+        paths: ['M16.405 5.501c-.115 0-.193.014-.274.033v.013h.014c.054.104.146.18.214.273.054.107.1.214.154.32l.014-.015c.094-.066.14-.172.14-.333-.04-.047-.046-.094-.08-.14-.04-.067-.126-.1-.18-.153zM5.77 18.695h-.927a50.854 50.854 0 00-.27-4.41h-.008l-1.41 4.41H2.45l-1.4-4.41h-.01a72.892 72.892 0 00-.195 4.41H0c.055-1.966.192-3.81.41-5.53h1.15l1.335 4.064h.008l1.347-4.064h1.095c.242 2.015.384 3.86.428 5.53zm4.017-4.08c-.378 2.045-.876 3.533-1.492 4.46-.482.716-1.01 1.073-1.583 1.073-.153 0-.34-.046-.566-.138v-.494c.11.017.24.026.386.026.268 0 .483-.075.647-.222.197-.18.295-.382.295-.605 0-.155-.077-.47-.23-.944L6.23 14.615h.91l.727 2.36c.164.536.233.91.205 1.123.4-1.064.678-2.227.835-3.483zm12.325 4.08h-2.63v-5.53h.885v4.85h1.745zm-3.32.135l-1.016-.5c.09-.076.177-.158.255-.25.433-.506.648-1.258.648-2.253 0-1.83-.718-2.746-2.155-2.746-.704 0-1.254.232-1.65.697-.43.508-.646 1.256-.646 2.245 0 .972.19 1.686.574 2.14.35.41.877.615 1.583.615.264 0 .506-.033.725-.098l1.325.772.36-.622zM15.5 17.588c-.225-.36-.337-.94-.337-1.736 0-1.393.424-2.09 1.27-2.09.443 0 .77.167.977.5.224.362.336.936.336 1.723 0 1.404-.424 2.108-1.27 2.108-.445 0-.77-.167-.978-.5zm-1.658-.425c0 .47-.172.856-.516 1.156-.344.3-.803.45-1.384.45-.543 0-1.064-.172-1.573-.515l.237-.476c.438.22.833.328 1.19.328.332 0 .593-.073.783-.22a.754.754 0 00.3-.615c0-.33-.23-.61-.648-.845-.388-.213-1.163-.657-1.163-.657-.422-.307-.632-.636-.632-1.177 0-.45.157-.81.47-1.085.315-.278.72-.415 1.22-.415.512 0 .98.136 1.4.41l-.213.476a2.726 2.726 0 00-1.064-.23c-.283 0-.502.068-.654.206a.685.685 0 00-.248.524c0 .328.234.61.666.85.393.215 1.187.67 1.187.67.433.305.648.63.648 1.168zm9.382-5.852c-.535-.014-.95.04-1.297.188-.1.04-.26.04-.274.167.055.053.063.14.11.214.08.134.218.313.346.407.14.11.28.216.427.31.26.16.555.255.81.416.145.094.293.213.44.313.073.05.12.14.214.172v-.02c-.046-.06-.06-.147-.105-.214-.067-.067-.134-.127-.2-.193a3.223 3.223 0 00-.695-.675c-.214-.146-.682-.35-.77-.595l-.013-.014c.146-.013.32-.066.46-.106.227-.06.435-.047.67-.106.106-.027.213-.06.32-.094v-.06c-.12-.12-.21-.283-.334-.395a8.867 8.867 0 00-1.104-.823c-.21-.134-.476-.22-.697-.334-.08-.04-.214-.06-.26-.127-.12-.146-.19-.34-.275-.514a17.69 17.69 0 01-.547-1.163c-.12-.262-.193-.523-.34-.763-.69-1.137-1.437-1.826-2.586-2.5-.247-.14-.543-.2-.856-.274-.167-.008-.334-.02-.5-.027-.11-.047-.216-.174-.31-.235-.38-.24-1.364-.76-1.644-.072-.18.434.267.862.422 1.082.115.153.26.328.34.5.047.116.06.235.107.356.106.294.207.622.347.897.073.14.153.287.247.413.054.073.146.107.167.227-.094.136-.1.334-.154.5-.24.757-.146 1.693.194 2.25.107.166.362.534.703.393.3-.12.234-.5.32-.835.02-.08.007-.133.048-.187v.015c.094.188.188.367.274.555.206.328.566.668.867.895.16.12.287.328.487.402v-.02h-.015c-.043-.058-.1-.086-.154-.133a3.445 3.445 0 01-.35-.4 8.76 8.76 0 01-.747-1.218c-.11-.21-.202-.436-.29-.643-.04-.08-.04-.2-.107-.24-.1.146-.247.273-.32.453-.127.288-.14.642-.188 1.01-.027.007-.014 0-.027.014-.214-.052-.287-.274-.367-.46-.2-.475-.233-1.238-.06-1.785.047-.14.247-.582.167-.716-.042-.127-.174-.2-.247-.303a2.478 2.478 0 01-.24-.427c-.16-.374-.24-.788-.414-1.162-.08-.173-.22-.354-.334-.513-.127-.18-.267-.307-.368-.52-.033-.073-.08-.194-.027-.274.014-.054.042-.075.094-.09.088-.072.335.022.422.062.247.1.455.194.662.334.094.066.195.193.315.226h.14c.214.047.455.014.655.073.355.114.675.28.962.46a5.953 5.953 0 012.085 2.286c.08.154.115.295.188.455.14.33.313.663.455.982.14.315.275.636.476.897.1.14.502.213.682.286.133.06.34.115.46.188.23.14.454.3.67.454.11.076.443.243.463.378z'],
+      },
+    }
+
+    /** 连接类型 → 品牌标识；HGDB 各兼容模式都是同一个产品标。 */
+    function brandOf(kind) {
+      const value = String(kind ?? '')
+      if (value === '') return ''
+      if (value === 'postgresql' || value === 'hgdb-pg') return 'postgresql'
+      if (value.startsWith('hgdb')) return 'hgdb'
+      return value
+    }
+
+    function BrandMark(props) {
+      const size = typeof props.size === 'number' ? props.size : 16
+      const brand = brandOf(props.kind)
+      // HGDB 用厂商字标位图，其余用内联路径。
+      if (brand === 'hgdb') {
+        // 透明底字标：浅色主题用深色笔画版本，深色主题用浅色笔画版本（CSS 切换）。
+        return h('span', { className: 'hcs-brandLogo', 'aria-hidden': 'true' },
+          h('img', { className: 'hcs-brandLogoInk', src: HGDB_LOGO, alt: '', draggable: false, style: { height: size } }),
+          h('img', { className: 'hcs-brandLogoOnDark', src: HGDB_LOGO_ON_DARK, alt: '', draggable: false, style: { height: size } }))
+      }
+      const mark = BRAND_MARKS[brand]
+      if (mark === undefined) return h(StudioIcon, { name: 'database', size })
+      const stroked = typeof mark.stroke === 'number'
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: stroked ? 'none' : mark.color,
+        fillRule: mark.fillRule,
+        stroke: stroked ? mark.color : 'none',
+        strokeWidth: stroked ? mark.stroke : undefined,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        focusable: 'false',
+      }, mark.paths.map((d, index) => h('path', { key: index, d })))
+    }
+
     /**
      * 自定义下拉：原生 <select> 的弹出层由系统绘制，打开时会先闪一块灰色面板；
      * 这里用按钮 + 绝对定位菜单替代，菜单挂在字段自身下方，避免受弹窗 transform/filter 影响而错位。
@@ -8900,7 +9103,8 @@ ${disable}`,
             onChange(option.value)
             setOpen(false)
           },
-        }, option.label)))
+        }, option.brand ? h(BrandMark, { kind: option.brand, size: 15 }) : null,
+        h('span', { className: 'hch-selectOptionLabel' }, option.label))))
         : null
       return h('div', { className: 'hch-selectWrap' },
         h('button', {
@@ -8913,6 +9117,7 @@ ${disable}`,
           'aria-label': ariaLabel,
           onClick: toggle,
         },
+        selected === undefined || selected.brand === undefined ? null : h(BrandMark, { kind: selected.brand, size: 15 }),
         h('span', { className: 'hch-selectValue' }, selected === undefined ? '\u2014' : selected.label),
         h('span', { className: 'hch-selectArrow', 'aria-hidden': 'true' })),
         menu === null || typeof document === 'undefined'
@@ -10189,7 +10394,16 @@ ${disable}`,
       }, [activeTaskId, active.id, treeFiltered])
       const availableTypes = Array.from(new Set(contextFiles
         .map(file => file.objType)
-        .filter(type => typeof type === 'string' && type !== ''))).sort()
+        .filter(type => typeof type === 'string' && type !== '')))
+        // 按树里的语义顺序（表 → 视图 → 例程 → 包 → 触发器 → ...），不要按字母排。
+        .sort((a, b) => {
+          const left = ALL_OBJECT_TYPES.indexOf(a)
+          const right = ALL_OBJECT_TYPES.indexOf(b)
+          if (left === right) return a.localeCompare(b)
+          if (left < 0) return 1
+          if (right < 0) return -1
+          return left - right
+        })
       const contextReady = activeTask !== undefined
       const hasActiveSql = contextReady && active.sql.trim() !== ''
       const hasSourceConnection = sourceContext && connections.some(conn => conn.id === activeTask.sourceId && isSourceKind(conn.kind))
@@ -10233,6 +10447,10 @@ ${disable}`,
               : t({ deleted: 'execMarkDeleted', error: 'execMarkFailed', unknown: 'execMarkUnknown' }[state.execution] ?? 'execMarkIdle')
         const conversionLabel = t(fileBusy ? 'converting'
           : ({ stale: 'reconvertState', manual: 'manualSqlState', ok: 'convertDone', error: 'convertFailed' }[state.conversion] ?? 'homeConvertPending'))
+        // 执行状态靠「底色 + 图形」一起区分：已删除与失败都是红色系时只看颜色分不出来。
+        const execIcon = fileExec || state.execution === 'running' ? 'play'
+          : state.verificationDifference ? 'diff'
+            : ({ ok: 'check', error: 'close', deleted: 'trash', unknown: 'clock' })[state.execution] ?? 'play'
         return h(React.Fragment, null,
         h('span', {
           className: 'hcs-fileStatus',
@@ -10249,7 +10467,7 @@ ${disable}`,
             'data-status': fileExec ? 'running' : state.verificationDifference ? 'difference' : state.execution,
             title: inherited ? t('fileExecutionStatus', { status: execLabel })
               : state.execution === 'error' && !fileExec ? (file.execNote || execLabel) : execLabel,
-          }, h(StudioIcon, { name: 'play', size: 9 }))
+          }, h(StudioIcon, { name: execIcon, size: 10 }))
           : null)
       }
       const fileRow = (file) => {
@@ -10331,6 +10549,8 @@ ${disable}`,
         fileStatusIcons(file, fileBusy, fileExec))
       }
       /** 紧凑筛选下拉：图标 + 当前值 + 菜单，替代原生 select 的系统样式。 */
+      const chipIcon = (name, brand) => h('span', { className: 'hcs-chipIcon', 'aria-hidden': 'true' },
+        brand ? h(BrandMark, { kind: brand, size: 15 }) : h(StudioIcon, { name, size: 12 }))
       const chipSelect = (id, icon, label, value, options, onPick) => {
         const active = options.find(option => option.value === value)
         const open = openFilter === id
@@ -10358,10 +10578,11 @@ ${disable}`,
                 setOpenFilter('')
               },
             },
+            chipIcon(option.icon ?? 'file', option.brand),
+            h('span', { className: 'hcs-chipItemText' }, option.label),
             option.value === value
-              ? h(StudioIcon, { name: 'check', size: 11 })
-              : h('span', { className: 'hcs-chipDot', 'aria-hidden': 'true' }),
-            h('span', null, option.label))))
+              ? h('span', { className: 'hcs-chipCheck', 'aria-hidden': 'true' }, h(StudioIcon, { name: 'check', size: 11 }))
+              : null)))
             : null)
       }
 
@@ -10723,6 +10944,17 @@ ${disable}`,
         // 用窄空格包裹分隔符：既有边界感，又比普通空格省地方
         return `${task.name}\u2009\u00b7\u2009${mode}`
       }
+      /** 任务下拉里的图标：源库任务用数据库图标，本地 SQL 任务用文件图标。 */
+      const taskSelectIcon = (task) => {
+        if (task === null || task === undefined) return 'layers'
+        return task.origin === 'source' ? 'database' : 'file'
+      }
+      /** 源库类型只用来给图标上色，标签里已经写了 Oracle / MySQL。 */
+      const taskSelectEngine = (task) => {
+        if (task === null || task === undefined || task.origin !== 'source') return ''
+        const source = connections.find(conn => conn.id === (task.sourceId ?? ''))
+        return source === undefined ? '' : source.kind
+      }
       const selectTask = (id) => {
         setSourceTab('source')
         setPaneTab('result')
@@ -10881,6 +11113,8 @@ ${disable}`,
         }
         if (/permission denied/i.test(text)) return t('execErrPermission', { detail: text })
         if (/syntax error at or near/i.test(text)) return t('execErrSyntax', { detail: text })
+        const missingPackage = /package\s+"([^"]+)"\s+does not exist/i.exec(text)
+        if (missingPackage !== null) return t('execErrMissingPackage', { name: missingPackage[1], detail: text })
         if (/(?:relation|function|operator|type)\s+.+\s+does not exist/i.test(text)) return t('execErrMissing', { detail: text })
         return text
       }
@@ -11557,7 +11791,7 @@ ${disable}`,
                 value: wizard.sourceId,
                 options: [
                   { value: '', label: t('taskSourcePlaceholder') },
-                  ...sourceConns.map(conn => ({ value: conn.id, label: `${conn.name} (${engineLabel(conn.kind)})` })),
+                  ...sourceConns.map(conn => ({ value: conn.id, label: `${conn.name} (${engineLabel(conn.kind)})`, brand: brandOf(conn.kind) })),
                 ],
                 onChange: (next) => {
                   const picked = sourceConns.find(conn => conn.id === next)
@@ -11584,7 +11818,7 @@ ${disable}`,
               value: wizard.targetId,
               options: [
                 { value: '', label: t('taskTargetPlaceholder') },
-                ...targetConns.map(conn => ({ value: conn.id, label: `${conn.name} (${engineLabel(conn.kind)})` })),
+                ...targetConns.map(conn => ({ value: conn.id, label: `${conn.name} (${engineLabel(conn.kind)})`, brand: brandOf(conn.kind) })),
               ],
               onChange: (next) => {
                 const picked = targetConns.find(conn => conn.id === next)
@@ -12603,11 +12837,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
           .flatMap(([, items]) => items.map(item => dependencyIdent(item.name)))))
         const review = targets.map(file => {
           const definitions = localSqlTreeGroups(file.result)
-          const objectKey = value => value.replace(/\s*\.\s*/g, '.').toLowerCase()
-          const drops = executionDropImpact(file.result).map(drop => ({
-            ...drop, rebuild: definitions.some(([type, items]) => type === drop.type
-              && items.some(item => objectKey(item.name) === objectKey(drop.name))),
-          }))
+          const drops = dropRebuildFlags(file.result)
           const refs = [...new Set(depsOfFile(file))].filter(name => !created.has(dependencyIdent(name)))
           const dynamic = /\b(?:EXECUTE\s+IMMEDIATE|DBMS_SQL\s*\.|PREPARE\s+\w+\s+FROM|EXECUTE\s+(?!FUNCTION\b|PROCEDURE\b)\w+[\s;])/i.test(stripSqlNoise(file.result))
           const alterPattern = new RegExp('\\bALTER\\s+(?:TABLE|VIEW|SEQUENCE|INDEX)\\s+(?:IF\\s+EXISTS\\s+)?(' + DROP_NAME + ')', 'gi')
@@ -12717,7 +12947,9 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
           const split = dropPreambleOf(executionSql(file))
           if (split.drops.length > 0) {
             const drops = resultDialect === 'postgresql' ? orderPgTriggerDrops(split.drops, split.rest) : split.drops
-            dropById.set(file.id, drops.map(sql => sql.replace(/\s+CASCADE(?=\s*;\s*$)/i, '')).join('\n'))
+            dropById.set(file.id, withTriggerFunctionDrops(
+              drops.map(sql => sql.replace(/\s+CASCADE(?=\s*;\s*$)/i, '')),
+              split.rest, resultDialect).join('\n'))
           }
           execSqlById.set(file.id, split.rest)
         }
@@ -13532,6 +13764,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
         if (kind === 'mysql') return t('connKindMysql')
         if (kind === 'hgdb-oracle') return t('connKindHgdbOracle')
         if (kind === 'hgdb-mysql') return t('connKindHgdbMysql')
+        if (kind === 'postgresql') return t('connKindPostgresql')
         return t('connKindHgdbPostgresql')
       }
       const connField = (id, label, control) => h('div', { className: 'hcs-connField' },
@@ -13539,7 +13772,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
         control)
       const connRow = (conn) => h('div', { key: conn.id, className: 'hcs-conn hch-connRow' },
         h('div', { className: 'hcs-connMain' },
-          h('span', { className: 'hcs-connName' }, conn.name),
+          h('span', { className: 'hcs-connName' }, h(BrandMark, { kind: conn.kind, size: 16 }), h('span', null, conn.name)),
           h('span', { className: 'hcs-connMeta' }, `${connKindLabel(conn.kind)} \u00b7 ${conn.host}:${conn.port}/${conn.database}`),
           conn.schema ? h('span', { className: 'hcs-connMeta' }, `schema: ${conn.schema}`) : null),
         h('div', { className: 'hcs-connActions' },
@@ -13596,13 +13829,14 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
             value: connDraft.kind,
             options: connSide === 'source'
               ? [
-                { value: 'oracle', label: t('connKindOracle') },
-                { value: 'mysql', label: t('connKindMysql') },
+                { value: 'oracle', label: t('connKindOracle'), brand: 'oracle' },
+                { value: 'mysql', label: t('connKindMysql'), brand: 'mysql' },
               ]
               : [
-                { value: 'hgdb', label: t('connKindHgdbPostgresql') },
-                { value: 'hgdb-oracle', label: t('connKindHgdbOracle') },
-                { value: 'hgdb-mysql', label: t('connKindHgdbMysql') },
+                { value: 'hgdb', label: t('connKindHgdbPostgresql'), brand: 'hgdb' },
+                { value: 'hgdb-oracle', label: t('connKindHgdbOracle'), brand: 'hgdb' },
+                { value: 'hgdb-mysql', label: t('connKindHgdbMysql'), brand: 'hgdb' },
+                { value: 'postgresql', label: t('connKindPostgresql'), brand: 'postgresql' },
               ],
             onChange: (next) => setConnDraft({
               ...connDraft,
@@ -14219,9 +14453,9 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
               h('span', { className: 'hcs-diffNo' }, String(row.newNo ?? '')),
               h('span', { className: 'hcs-diffSign' }, row.type === 'add' ? '+' : '−'),
               h('code', { className: 'hcs-diffText' }, row.text)))) : null,
-        confirmRequest.review ? h('div', { style: { maxHeight: '32vh', overflow: 'auto' } },
-          confirmRequest.review.map(({ file, drops, refs, missing, dynamic, permissionIssues, permissionUnknown }) => h('div', { key: file.id, className: 'hcs-ruleItem' },
-            h('button', { type: 'button', className: 'hcs-btn', onClick: () => {
+        confirmRequest.review ? h('div', { className: 'hch-confirmReview' },
+          confirmRequest.review.map(({ file, drops, refs, missing, dynamic, permissionIssues, permissionUnknown }) => h('div', { key: file.id, className: 'hch-confirmReviewItem' },
+            h('button', { type: 'button', className: 'hcs-btn', title: file.name, onClick: () => {
               resolveConfirm(false)
               setActiveId(file.id)
               setSourceTab('source')
@@ -15055,10 +15289,12 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
           const qualifiers = [['reconvertState', display.reconvert], ['manualSqlState', display.manual],
             ['execMarkUnknown', display.unknown], ['verificationDifference', display.differences]]
             .filter(([, count]) => count > 0).map(([key, count]) => t(key) + ' ' + count)
+          const sourceConn = task.origin === 'source' ? connections.find(conn => conn.id === task.sourceId) : undefined
           return {
             id: task.id,
             task,
             name: task.name,
+            sourceKind: sourceConn === undefined ? '' : sourceConn.kind,
             meta: [`${originText} \u2192 ${targetText}`, task.schema, objectText, t(COMPAT_MODE_KEYS[taskCompatMode(task)]), ...qualifiers].filter(Boolean).join(' · '),
             types,
             status: display.status,
@@ -15133,7 +15369,11 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 },
                 h('span', { className: `hch-taskIcon is-${task.status}` }, h(StudioIcon, { name: taskStatusMeta[task.status].icon, size: 15 })),
                 h('span', { className: 'hch-pageRowMain' },
-                  h('b', { className: 'hch-pageRowTitle' }, task.name),
+                  h('span', { className: 'hch-pageRowHead' },
+                    task.sourceKind
+                      ? h(BrandMark, { kind: task.sourceKind, size: 15 })
+                      : h(StudioIcon, { name: 'file', size: 14 }),
+                    h('b', { className: 'hch-pageRowTitle' }, task.name)),
                   h('span', { className: 'hch-pageRowMeta' }, task.meta),
                   Array.isArray(task.types) && task.types.length > 0
                     ? h('span', { className: 'hch-taskTypeChips' },
@@ -15181,6 +15421,13 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                       onClick: (event) => { event.stopPropagation(); removeTask(task.task) },
                     }, h(StudioIcon, { name: 'trash', size: 13 })),
                     h('span', { className: 'hch-taskArrow' }, h(StudioIcon, { name: 'arrowUpRight', size: 14 })))))))))
+
+      // 下拉菜单里的选项图标：和作用对象一一对应，扫一眼就知道是哪一类。
+      const chipScopeIcon = name => ({
+        executionScopeTask: 'layers', executionScopeFiltered: 'list',
+        workbarConvertSelected: 'check', convertPendingOnly: 'clock',
+      })[name] ?? 'bolt'
+      const chipExecScopeIcon = mode => ({ task: 'layers', filtered: 'list', checked: 'check', retry: 'sync' })[mode] ?? 'play'
 
       return h('div', { className: 'hcs hcs-app', 'data-theme': theme },
         h('style', null, PAGE_CSS),
@@ -15241,7 +15488,8 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                           key: label, type: 'button', className: 'hcs-chipItem', disabled: files.length === 0,
                           title: hint ? t(hint) : undefined,
                           onClick: () => { setOpenFilter(''); convertFiles(files, previewManual) },
-                        }, h('span', null, t(label)), h('span', { className: 'hcs-executionCount' }, files.length))))
+                        }, h('span', { className: 'hcs-chipLabelGroup' }, chipIcon(chipScopeIcon(label)), h('span', null, t(label))),
+                          h('span', { className: 'hcs-executionCount' }, files.length))))
                     : null),
                 h('div', { className: 'hcs-chipSelect hcs-workbarMenu' },
                   h('button', {
@@ -15258,7 +15506,8 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                           key: mode, type: 'button', className: 'hcs-chipItem', disabled: count === 0,
                           title: hint ? t(hint) : undefined,
                           onClick: () => { setOpenFilter(''); executeFiles(files, mode) },
-                        }, h('span', null, label ? t(label) : executionScopeLabel(mode)), h('span', { className: 'hcs-executionCount' }, count))))
+                        }, h('span', { className: 'hcs-chipLabelGroup' }, chipIcon(chipExecScopeIcon(mode)),
+                            h('span', null, label ? t(label) : executionScopeLabel(mode))), h('span', { className: 'hcs-executionCount' }, count))))
                     : null),
                 h('div', { className: 'hcs-chipSelect hcs-workbarMenu' },
                   h('button', {
@@ -15272,18 +15521,18 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                       type: 'button', className: 'hcs-chipItem',
                       disabled: visible.every(file => !file.sql.trim()),
                       onClick: () => { setOpenFilter(''); exportFiles(visible, 'sql') },
-                    }, t('exportSourceSql')),
+                    }, h('span', { className: 'hcs-chipLabelGroup' }, chipIcon('file'), h('span', null, t('exportSourceSql')))),
                     h('button', {
                       type: 'button', className: 'hcs-chipItem', title: t('workbarExportAllHint'),
                       disabled: visible.every(file => !file.result.trim()),
                       onClick: () => { setOpenFilter(''); exportAll() },
-                    }, t('exportConvertedSql')),
-                    [['drop', 'migrationDrop'], ['create', 'migrationCreate'], ['impact', 'migrationImpact']].map(([phase, label]) =>
+                    }, h('span', { className: 'hcs-chipLabelGroup' }, chipIcon('braces'), h('span', null, t('exportConvertedSql')))),
+                    [['drop', 'migrationDrop', 'trash'], ['create', 'migrationCreate', 'plus'], ['impact', 'migrationImpact', 'list']].map(([phase, label, icon]) =>
                       h('button', {
                         key: phase, type: 'button', className: 'hcs-chipItem',
                         disabled: !displayFiles.some(canExecuteResult),
                         onClick: () => { setOpenFilter(''); exportMigration(phase) },
-                      }, t(label)))) : null),
+                      }, h('span', { className: 'hcs-chipLabelGroup' }, chipIcon(icon), h('span', null, t(label)))))) : null),
                 h('div', { className: 'hcs-chipSelect hcs-workbarMenu' },
                   h('button', {
                     type: 'button',
@@ -15293,10 +15542,10 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                     onClick: () => setOpenFilter(openFilter === 'report' ? '' : 'report'),
                   }, h(StudioIcon, { name: 'list', size: 14 }), t('workbarReport')),
                   openFilter === 'report' && contextReady ? h('div', { className: 'hcs-chipMenu' },
-                      [['md', 'Markdown'], ['csv', 'CSV'], ['html', 'HTML']].map(([format, label]) => h('button', {
+                      [['md', 'Markdown', 'file'], ['csv', 'CSV', 'table'], ['html', 'HTML', 'eye']].map(([format, label, icon]) => h('button', {
                       key: format, type: 'button', className: 'hcs-chipItem',
                         onClick: () => { setOpenFilter(''); exportReport(format) },
-                    }, label))) : null))
+                    }, h('span', { className: 'hcs-chipLabelGroup' }, chipIcon(icon), h('span', null, label))))) : null))
             ),
           h('div', { className: 'hcs-body' },
             h('aside', { className: 'hcs-list hcs-explorer' },
@@ -15309,10 +15558,11 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                     t('taskSelectLabel'),
                     activeTaskId,
                     [
-                      { value: '', label: t('taskSelectPlaceholder') },
+                      { value: '', label: t('taskSelectPlaceholder'), icon: 'layers' },
                       ...[...tasks]
                         .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-                        .map(task => ({ value: task.id, label: taskOptionLabel(task) })),
+                        .map(task => ({ value: task.id, label: taskOptionLabel(task),
+                          icon: taskSelectIcon(task), brand: taskSelectEngine(task) })),
                     ],
                     selectTask,
                   ),
@@ -15335,7 +15585,8 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                     'layers',
                     t('objectType'),
                     typeFilter,
-                    [{ value: 'all', label: t('typeAll') }, ...availableTypes.map(type => ({ value: type, label: type }))],
+                    [{ value: 'all', label: t('typeAll'), icon: 'layers' },
+                      ...availableTypes.map(type => ({ value: type, label: type, icon: objectTypeIcon(type) }))],
                     setTypeFilter,
                   ),
                   h('span', { className: 'hcs-listCount' }, `${doneCount} / ${visible.length}`)),
@@ -15347,12 +15598,12 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                     t('filterConv'),
                     convFilter,
                     [
-                      { value: 'all', label: t('filterAll') },
-                      { value: 'done', label: t('filterDone') },
-                      { value: 'pending', label: t('filterPending') },
-                      { value: 'stale', label: t('reconvertState') },
-                      { value: 'manual', label: t('manualSqlState') },
-                      { value: 'failed', label: t('filterFailed') },
+                      { value: 'all', label: t('filterAll'), icon: 'list' },
+                      { value: 'done', label: t('filterDone'), icon: 'check' },
+                      { value: 'pending', label: t('filterPending'), icon: 'clock' },
+                      { value: 'failed', label: t('filterFailed'), icon: 'alert' },
+                      { value: 'stale', label: t('reconvertState'), icon: 'sync' },
+                      { value: 'manual', label: t('manualSqlState'), icon: 'edit' },
                     ],
                     setConvFilter,
                   ),
@@ -15363,14 +15614,14 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                       t('filterExec'),
                       execFilter,
                       [
-                        { value: 'all', label: t('filterAll') },
-                        { value: 'ok', label: t('filterExecDone') },
-                        { value: 'pending', label: t('filterExecPending') },
-                        { value: 'unknown', label: t('execMarkUnknown') },
-                        { value: 'difference', label: t('verificationDifference') },
-                        { value: 'deleted', label: t('execMarkDeleted') },
-                        { value: 'rebuilt', label: t('execMarkRebuilt') },
-                        { value: 'failed', label: t('filterExecFailed') },
+                        { value: 'all', label: t('filterAll'), icon: 'list' },
+                        { value: 'ok', label: t('filterExecDone'), icon: 'check' },
+                        { value: 'pending', label: t('filterExecPending'), icon: 'play' },
+                        { value: 'failed', label: t('filterExecFailed'), icon: 'close' },
+                        { value: 'unknown', label: t('execMarkUnknown'), icon: 'clock' },
+                        { value: 'difference', label: t('verificationDifference'), icon: 'diff' },
+                        { value: 'deleted', label: t('execMarkDeleted'), icon: 'trash' },
+                        { value: 'rebuilt', label: t('execMarkRebuilt'), icon: 'sync' },
                       ],
                       setExecFilter,
                     )
@@ -15539,13 +15790,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                               ? t('depsDdlLoading')
                               : (rowDdl === '' ? t('depsNoDdl') : rowDdl))
                             : null)
-                      })),
-
-                      depsFetched && dbDependencyItems.length > 0
-                        ? null
-                        : h('p', { className: 'hcs-depsHint' }, depsFetched
-                          ? t('depsStaticListHint')
-                          : (activeTask !== undefined && activeTask.origin === 'source' ? t('depsStaticHint') : t('depsHint')))))
+                      }))))
                 : sourceUnread
                   ? h('div', { className: 'hcs-emptyState' },
                     h('div', { className: 'hcs-emptyIcon' }, h(StudioIcon, { name: 'database', size: 24 })),
@@ -15722,12 +15967,17 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
             },
             activeTask === undefined || activeTask.origin !== 'source'
               ? h(React.Fragment, null,
-                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuDelete }, t('delete')),
-                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuRename }, t('rename')),
-                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuConvert }, t('convert')))
+                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuDelete },
+                  h(StudioIcon, { name: 'trash', size: 13 }), t('delete')),
+                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuRename },
+                  h(StudioIcon, { name: 'edit', size: 13 }), t('rename')),
+                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuConvert },
+                  h(StudioIcon, { name: 'bolt', size: 13 }), t('convert')))
               : h(React.Fragment, null,
-                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuConvert }, t('convert')),
-                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuRefetch }, t('refetch'))))
+                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuConvert },
+                  h(StudioIcon, { name: 'bolt', size: 13 }), t('convert')),
+                h('button', { type: 'button', className: 'hcs-menuItem', onClick: menuRefetch },
+                  h(StudioIcon, { name: 'sync', size: 13 }), t('refetch'))))
             : null,
         wizard === null ? null : renderOverlay(renderTaskWizard(), theme)),
         cleanupDialog,
@@ -15790,7 +16040,8 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
       __compat: { COMPAT_MODES, compatModeForKind, taskCompatMode },
       __analysis: { diffLines, inlineDiff, groupRules, ruleInfo, RULE_CATALOG, RULE_CATEGORY_KEYS },
       __deps: { dependencyRefsOf, stripSqlNoise, dependencyIdent },
-      __drop: { dropStatementFor, withDropStatement, stripDropPreamble, dropPreambleOf, splitMigrationSql, planDependencyOrder, orderPgTriggerDrops },
+      __brand: { BRAND_MARKS, brandOf },
+      __drop: { dropStatementFor, withDropStatement, stripDropPreamble, dropPreambleOf, splitMigrationSql, planDependencyOrder, orderPgTriggerDrops, dropRebuildFlags, withTriggerFunctionDrops },
       __homePreview: { HomeView, StudioPage, StudioTopNav, zh, en, PAGE_CSS, HOME_CSS, makeTranslator, readLang, saveLang },
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'hgdb-convert-studio: dictionaries')
