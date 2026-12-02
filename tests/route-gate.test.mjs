@@ -21,6 +21,8 @@ test('the host Connection gate is applied before the local fallback', () => {
   assert.match(host, /ctx\.get\(['"]connection['"]\)/)
 })
 
-test('engines.dsh requires the host that ships the connection gate', () => {
-  assert.equal(pkg.engines?.dsh, '>=0.2.3')
+test('engines.dsh admits the host that already ships the connection gate', () => {
+  // 0.2.3 尚未发布；latest 是 0.2.2-rc.5，它已带 ctx.connection.requestRejection。
+  // 收紧到 >=0.2.3 会让包在唯一的正式版本上装不上。
+  assert.equal(pkg.engines?.dsh, '>=0.2.2-rc.5')
 })

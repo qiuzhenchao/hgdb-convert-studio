@@ -1,8 +1,8 @@
 {
   "name": "dsh-hgdb-convert-studio",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "engines": {
-    "dsh": ">=0.2.3"
+    "dsh": ">=0.2.2-rc.5"
   },
   "type": "module",
   "scripts": {
