@@ -639,6 +639,13 @@ const connectionRejection = (connection, req) => {
   }
 }
 
+/**
+ * engines.dsh 的取值说明：
+ * 本插件按维护者要求接入 ctx.connection.requestRejection，该 API 自 0.2.2-rc.5 起已随
+ * dsh-client-connection 发布（lib/index.js 的 requestRejection），因此下界取 0.2.2-rc.5。
+ * 不要收紧到 >=0.2.3：0.2.3 至今只有 alpha，>=0.2.3 不匹配预发布版本，会让包在所有
+ * 已发布宿主上都无法安装。宿主未挂载 Connection 服务时，下面退回本地 Origin 校验。
+ */
 export function apply(ctx, config = {}) {
   /** Optional: present when the host mounts its Connection service. */
   const connection = ctx.get('connection')

@@ -8695,6 +8695,9 @@ ${disable}`,
     const defaultPortFor = (kind) => {
       if (kind === 'oracle' || kind === 'hgdb-oracle') return '1521'
       if (kind === 'mysql' || kind === 'hgdb-mysql') return '3306'
+      // HighGo ships its PostgreSQL-protocol listener on 5866; a plain
+      // PostgreSQL server keeps the standard 5432.
+      if (kind === 'hgdb' || kind === 'hgdb-pg') return '5866'
       return '5432'
     }
     /** 目标兼容模式：目标库决定；未选目标库时由用户在向导里单选，默认 PostgreSQL。 */

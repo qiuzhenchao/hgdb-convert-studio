@@ -169,9 +169,9 @@ dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.0.5
 | 形态 | 默认端口 | 连接要点 |
 | --- | --- | --- |
 | PostgreSQL | 5432 | 用户一般为 `postgres`，库填业务库；转换规则与 HGDB-V9-PostgreSQL 完全一致 |
-| HGDB-V9-PostgreSQL | 5432 | 标准 PostgreSQL 协议实例，按 HGDB 标准写法输出 |
+| HGDB-V9-PostgreSQL | 5866 | 标准 PostgreSQL 协议实例，按 HGDB 标准写法输出 |
 | HGDB-V9-Oracle | 1521 | Oracle 兼容实例（`ivorysql_ora` 等），库常用 `highgo`；仍走 PostgreSQL 协议，任务默认开兼容模式 |
-| HGDB-V9-MySQL | 33069 | MySQL 协议端口，库名即默认 schema；执行走 MySQL 驱动 + MySQL 语法 |
+| HGDB-V9-MySQL | 3306 | MySQL 协议端口，库名即默认 schema；执行走 MySQL 驱动 + MySQL 语法 |
 | Oracle（源） | 1521 | 读 `ALL_OBJECTS` / `ALL_DEPENDENCIES` 与 DDL |
 | MySQL（源） | 3306 | 「数据库/服务名」填库名，「默认 schema」留空时用库名 |
 
