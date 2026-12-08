@@ -1352,6 +1352,8 @@ window.__ModuleLoader__.load({
       settingsFeedbackCopied: '已复制',
       settingsIssues: '问题跟踪',
       settingsIssuesHint: '可复现的缺陷也可以提到 GitHub Issues。',
+      settingsRepository: 'GitHub 仓库',
+      settingsRepositoryHint: '源码、变更记录与收录条目都在这里。',
       homeStudio: '任务详情',
       homeConnections: '连接管理',
       navTasks: '任务中心',
@@ -2262,6 +2264,8 @@ window.__ModuleLoader__.load({
       settingsFeedbackCopied: 'Copied',
       settingsIssues: 'Issue tracker',
       settingsIssuesHint: 'Reproducible defects can also go to GitHub Issues.',
+      settingsRepository: 'GitHub repository',
+      settingsRepositoryHint: 'Source, history, and the marketplace entry live here.',
       homeStudio: 'Task detail',
       homeConnections: 'Connections',
       navTasks: 'Task center',
@@ -4214,6 +4218,7 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
 .hcs-app[data-theme='light'] .hch-settingsValue { color: #1c1917; }
   .hch-feedbackCell { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
   .hch-feedbackLink { text-decoration: underline; word-break: break-all; }
+  a.hch-iconBtn.hch-repoBtn { text-decoration: none; }
 .hcs-app[data-theme='light'] .hch-settingsText { color: #4b443d; }
 .hcs-app[data-theme='light'] .hch-themeSwitch { border-color: #e8e7e3; background: #ffffff; }
 .hcs-app[data-theme='light'] .hch-themeSwitch button { color: #6b6a67; }
@@ -8806,6 +8811,7 @@ ${disable}`,
     /** 反馈通道：设置页「关于」展示，纯静态文本，不联网。 */
     const FEEDBACK_EMAIL = '517344244@163.com'
     const FEEDBACK_ISSUES = 'https://github.com/qiuzhenchao/hgdb-convert-studio/issues'
+    const FEEDBACK_REPO = 'https://github.com/qiuzhenchao/hgdb-convert-studio'
     let pluginVersion = PLUGIN_VERSION
     ;(function loadPluginVersion() {
       if (typeof fetch !== 'function') return
@@ -8900,6 +8906,20 @@ ${disable}`,
     }
 
     /** Minimal stroked icon set so the overview does not depend on external assets. */
+    /** GitHub 标记：实心路径，与 StudioIcon 的描边风格区分，用于仓库链接。 */
+    function GitHubMark(props) {
+      const size = typeof props.size === 'number' ? props.size : 16
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'currentColor',
+        'aria-hidden': 'true',
+        focusable: 'false',
+      }, h('path', {
+        d: 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z',
+      }))
+    }
     function StudioIcon(props) {
       const size = typeof props.size === 'number' ? props.size : 16
       const paths = {
@@ -9348,6 +9368,14 @@ ${disable}`,
           item('connections', t('homeConnections')),
           item('settings', t('homeSettings'))),
         h('div', { className: 'hch-topRight' },
+          h('a', {
+            className: 'hch-iconBtn hch-repoBtn',
+            href: FEEDBACK_REPO,
+            target: '_blank',
+            rel: 'noreferrer',
+            title: t('settingsRepository'),
+            'aria-label': t('settingsRepository'),
+          }, h(GitHubMark, { size: 16 })),
           typeof onToggleLang === 'function'
             ? h('button', {
               type: 'button',
@@ -14294,6 +14322,8 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
                 })),
               settingsRow(t('settingsIssues'), t('settingsIssuesHint'),
                 h('a', { className: 'hch-settingsValue hch-feedbackLink', href: FEEDBACK_ISSUES, target: '_blank', rel: 'noreferrer' }, FEEDBACK_ISSUES)),
+              settingsRow(t('settingsRepository'), t('settingsRepositoryHint'),
+                h('a', { className: 'hch-settingsValue hch-feedbackLink', href: FEEDBACK_REPO, target: '_blank', rel: 'noreferrer' }, FEEDBACK_REPO)),
             ]))))
 
       const busyHere = busy !== null && busy.fileId === active.id

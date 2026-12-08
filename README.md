@@ -270,6 +270,7 @@ npm i && npm run check:js
 | --- | --- | --- |
 | 邮件 | [517344244@163.com](mailto:517344244@163.com) | 转换结果不对、规则缺失、需要远程协助 |
 | GitHub Issues | <https://github.com/qiuzhenchao/hgdb-convert-studio/issues> | 可复现的缺陷、功能建议 |
+| GitHub 仓库 | <https://github.com/qiuzhenchao/hgdb-convert-studio> | 源码、变更记录、收录条目 |
 
 工作台里也能直接看到：**设置 → 关于 → 反馈邮箱**，旁边有「复制邮箱」按钮。
 
