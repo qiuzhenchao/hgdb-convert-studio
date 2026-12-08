@@ -272,7 +272,10 @@ npm i && npm run check:js
 | GitHub Issues | <https://github.com/qiuzhenchao/hgdb-convert-studio/issues> | 可复现的缺陷、功能建议 |
 | GitHub 仓库 | <https://github.com/qiuzhenchao/hgdb-convert-studio> | 源码、变更记录、收录条目 |
 
-工作台里也能直接看到：**设置 → 关于 → 反馈邮箱**，旁边有「复制邮箱」按钮。
+顶栏右侧有两个图标，点一下就到：
+
+- ✉️ **信封图标**：直接打开邮件客户端，收件人已填好
+- 🐙 **GitHub 图标**：打开仓库首页，Issues 在仓库标签栏里
 
 发邮件时附上这些信息，定位会快很多：
 

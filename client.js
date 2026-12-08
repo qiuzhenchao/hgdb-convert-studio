@@ -1347,13 +1347,9 @@ window.__ModuleLoader__.load({
       settingsAbout: '关于',
       settingsVersion: '版本',
       settingsFeedback: '反馈邮箱',
-      settingsFeedbackHint: '问题、建议，或对转换结果有疑问，直接发邮件；附上源 SQL 与目标库版本能更快定位。',
-      settingsFeedbackCopy: '复制邮箱',
-      settingsFeedbackCopied: '已复制',
       settingsIssues: '问题跟踪',
       settingsIssuesHint: '可复现的缺陷也可以提到 GitHub Issues。',
       settingsRepository: 'GitHub 仓库',
-      settingsRepositoryHint: '源码、变更记录与收录条目都在这里。',
       homeStudio: '任务详情',
       homeConnections: '连接管理',
       navTasks: '任务中心',
@@ -2259,13 +2255,9 @@ window.__ModuleLoader__.load({
       settingsAbout: 'About',
       settingsVersion: 'Version',
       settingsFeedback: 'Feedback',
-      settingsFeedbackHint: 'Send problems, suggestions, or questions about a conversion result by email; include the source SQL and the target version.',
-      settingsFeedbackCopy: 'Copy address',
-      settingsFeedbackCopied: 'Copied',
       settingsIssues: 'Issue tracker',
       settingsIssuesHint: 'Reproducible defects can also go to GitHub Issues.',
       settingsRepository: 'GitHub repository',
-      settingsRepositoryHint: 'Source, history, and the marketplace entry live here.',
       homeStudio: 'Task detail',
       homeConnections: 'Connections',
       navTasks: 'Task center',
@@ -4216,9 +4208,8 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
 .hcs-app[data-theme='light'] .hch-settingsLabel b { color: #1c1917; }
 .hcs-app[data-theme='light'] .hch-settingsLabel small { color: #6b6a67; }
 .hcs-app[data-theme='light'] .hch-settingsValue { color: #1c1917; }
-  .hch-feedbackCell { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
   .hch-feedbackLink { text-decoration: underline; word-break: break-all; }
-  a.hch-iconBtn.hch-repoBtn { text-decoration: none; }
+  a.hch-iconBtn.hch-repoBtn, a.hch-iconBtn.hch-mailBtn { text-decoration: none; }
 .hcs-app[data-theme='light'] .hch-settingsText { color: #4b443d; }
 .hcs-app[data-theme='light'] .hch-themeSwitch { border-color: #e8e7e3; background: #ffffff; }
 .hcs-app[data-theme='light'] .hch-themeSwitch button { color: #6b6a67; }
@@ -8961,6 +8952,7 @@ ${disable}`,
         package: ['m12 3 8 4.5v9L12 21l-8-4.5v-9z', 'M4 7.5 12 12l8-4.5', 'M12 12v9'],
         sequence: ['M4 6h3M4 12h3M4 18h3', 'M11 6h9M11 12h9M11 18h9'],
         close: ['M6 6l12 12', 'M18 6 6 18'],
+        mail: ['M3.5 6.5h17a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-17a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z', 'm3.2 7.4 8.8 5.8 8.8-5.8'],
         edit: ['M4 20h4L20 8l-4-4L4 16z', 'm14 6 4 4'],
         cleanup: ['m14 3 7 7-9 9-7-7z', 'm5 12-3 3 7 7 3-3', 'M14 22h7'],
         trash: ['M4 7h16', 'M9 7V4h6v3', 'M6 7l1 13h10l1-13', 'M10 11v6M14 11v6'],
@@ -9369,6 +9361,12 @@ ${disable}`,
           item('settings', t('homeSettings'))),
         h('div', { className: 'hch-topRight' },
           h('a', {
+            className: 'hch-iconBtn hch-mailBtn',
+            href: `mailto:${FEEDBACK_EMAIL}`,
+            title: t('settingsFeedback'),
+            'aria-label': t('settingsFeedback'),
+          }, h(StudioIcon, { name: 'mail', size: 15 })),
+          h('a', {
             className: 'hch-iconBtn hch-repoBtn',
             href: FEEDBACK_REPO,
             target: '_blank',
@@ -9614,29 +9612,7 @@ ${disable}`,
 
     }
 
-    /**
-     * 反馈邮箱单元格：展示地址并支持一键复制，复制成功后按钮短暂显示「已复制」。
-     * @param {{ email: string, copyLabel: string, copiedLabel: string }} props
-     */
-    function FeedbackEmailCell(props) {
-      const [copied, setCopied] = React.useState(false)
-      const timerRef = React.useRef(null)
-      React.useEffect(() => () => {
-        if (timerRef.current !== null) clearTimeout(timerRef.current)
-      }, [])
-      const copy = () => {
-        copyText(props.email).then(() => {
-          setCopied(true)
-          if (timerRef.current !== null) clearTimeout(timerRef.current)
-          timerRef.current = setTimeout(() => setCopied(false), 1600)
-        }).catch(() => {})
-      }
-      return h('div', { className: 'hch-feedbackCell' },
-        h('b', { className: 'hch-settingsValue' }, props.email),
-        h('button', { type: 'button', className: 'hch-ctaSecondary hch-settingsBtn', onClick: copy },
-          copied ? props.copiedLabel : props.copyLabel))
-    }
-    function StudioPageBody(props) {
+   function StudioPageBody(props) {
       const { useWorkspaces, convert, collect, archiveOne, t, lang, onToggleLang } = props
       const initial = React.useMemo(readStoredState, [])
       const STORE_VERSION = '2.3.5'
@@ -14314,16 +14290,8 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
             ]),
             settingsCard(t('settingsAbout'), 'shield', [
               settingsRow(t('settingsVersion'), '', h('b', { className: 'hch-settingsValue' }, pluginVersion)),
-              settingsRow(t('settingsFeedback'), t('settingsFeedbackHint'),
-                h(FeedbackEmailCell, {
-                  email: FEEDBACK_EMAIL,
-                  copyLabel: t('settingsFeedbackCopy'),
-                  copiedLabel: t('settingsFeedbackCopied'),
-                })),
               settingsRow(t('settingsIssues'), t('settingsIssuesHint'),
                 h('a', { className: 'hch-settingsValue hch-feedbackLink', href: FEEDBACK_ISSUES, target: '_blank', rel: 'noreferrer' }, FEEDBACK_ISSUES)),
-              settingsRow(t('settingsRepository'), t('settingsRepositoryHint'),
-                h('a', { className: 'hch-settingsValue hch-feedbackLink', href: FEEDBACK_REPO, target: '_blank', rel: 'noreferrer' }, FEEDBACK_REPO)),
             ]))))
 
       const busyHere = busy !== null && busy.fileId === active.id
