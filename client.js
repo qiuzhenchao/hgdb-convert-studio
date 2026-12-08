@@ -4221,8 +4221,7 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
   .hch-feedbackPopTitle { font-size: 12px; color: #b8a99d; }
   .hch-feedbackPopMail { font-size: 13px; color: #f4e6da; word-break: break-all; }
   .hch-feedbackPopActions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .hch-feedbackPopLink { font-size: 12px; color: var(--hcs-brand); text-decoration: none; }
-  .hch-feedbackPopLink:hover { text-decoration: underline; }
+  .hch-feedbackAction { flex: 1 1 0; justify-content: center; }
   .hcs-app[data-theme='light'] .hch-feedbackPop { border-color: #e8e7e3; background: #ffffff; box-shadow: 0 12px 32px rgba(28, 25, 23, 0.16); }
   .hcs-app[data-theme='light'] .hch-feedbackPopTitle { color: #6b6a67; }
   .hcs-app[data-theme='light'] .hch-feedbackPopMail { color: #1c1917; }
@@ -9391,10 +9390,16 @@ ${disable}`,
           h('div', { className: 'hch-feedbackPopTitle' }, t('settingsFeedback')),
           h('code', { className: 'hch-feedbackPopMail' }, FEEDBACK_EMAIL),
           h('div', { className: 'hch-feedbackPopActions' },
-            h('button', { type: 'button', className: 'hch-ctaSecondary hch-settingsBtn', onClick: copy },
-              copied ? t('settingsFeedbackCopied') : t('settingsFeedbackCopy')),
-            h('a', { className: 'hch-feedbackPopLink', href: `mailto:${FEEDBACK_EMAIL}` },
-              t('settingsFeedbackOpen')))) : null)
+            h('button', {
+              type: 'button',
+              className: 'hch-ctaSecondary hch-settingsBtn hch-feedbackAction',
+              onClick: copy,
+            }, copied ? t('settingsFeedbackCopied') : t('settingsFeedbackCopy')),
+            h('button', {
+              type: 'button',
+              className: 'hch-ctaSecondary hch-settingsBtn hch-feedbackAction',
+              onClick: () => { if (typeof window !== 'undefined') window.location.href = `mailto:${FEEDBACK_EMAIL}` },
+            }, t('settingsFeedbackOpen')))) : null)
     }
     function StudioTopNav(props) {
       const { t, active, onNavigate, theme, onToggleTheme, lang, onToggleLang, onSetLang } = props
