@@ -1347,6 +1347,9 @@ window.__ModuleLoader__.load({
       settingsAbout: '关于',
       settingsVersion: '版本',
       settingsFeedback: '反馈邮箱',
+      settingsFeedbackCopy: '复制邮箱',
+      settingsFeedbackCopied: '已复制',
+      settingsFeedbackOpen: '用邮件客户端打开',
       settingsIssues: '问题跟踪',
       settingsIssuesHint: '可复现的缺陷也可以提到 GitHub Issues。',
       settingsRepository: 'GitHub 仓库',
@@ -2255,6 +2258,9 @@ window.__ModuleLoader__.load({
       settingsAbout: 'About',
       settingsVersion: 'Version',
       settingsFeedback: 'Feedback',
+      settingsFeedbackCopy: 'Copy address',
+      settingsFeedbackCopied: 'Copied',
+      settingsFeedbackOpen: 'Open mail client',
       settingsIssues: 'Issue tracker',
       settingsIssuesHint: 'Reproducible defects can also go to GitHub Issues.',
       settingsRepository: 'GitHub repository',
@@ -4210,6 +4216,16 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
 .hcs-app[data-theme='light'] .hch-settingsValue { color: #1c1917; }
   .hch-feedbackLink { text-decoration: underline; word-break: break-all; }
   a.hch-iconBtn.hch-repoBtn, a.hch-iconBtn.hch-mailBtn { text-decoration: none; }
+  .hch-feedbackWrap { position: relative; display: flex; flex: none; }
+  .hch-feedbackPop { position: absolute; top: 38px; right: 0; z-index: 60; display: flex; flex-direction: column; gap: 8px; width: 268px; padding: 12px 14px; border: 1px solid rgba(221, 163, 124, 0.28); border-radius: 12px; background: #1b1512; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); }
+  .hch-feedbackPopTitle { font-size: 12px; color: #b8a99d; }
+  .hch-feedbackPopMail { font-size: 13px; color: #f4e6da; word-break: break-all; }
+  .hch-feedbackPopActions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .hch-feedbackPopLink { font-size: 12px; color: var(--hcs-brand); text-decoration: none; }
+  .hch-feedbackPopLink:hover { text-decoration: underline; }
+  .hcs-app[data-theme='light'] .hch-feedbackPop { border-color: #e8e7e3; background: #ffffff; box-shadow: 0 12px 32px rgba(28, 25, 23, 0.16); }
+  .hcs-app[data-theme='light'] .hch-feedbackPopTitle { color: #6b6a67; }
+  .hcs-app[data-theme='light'] .hch-feedbackPopMail { color: #1c1917; }
 .hcs-app[data-theme='light'] .hch-settingsText { color: #4b443d; }
 .hcs-app[data-theme='light'] .hch-themeSwitch { border-color: #e8e7e3; background: #ffffff; }
 .hcs-app[data-theme='light'] .hch-themeSwitch button { color: #6b6a67; }
@@ -8952,7 +8968,7 @@ ${disable}`,
         package: ['m12 3 8 4.5v9L12 21l-8-4.5v-9z', 'M4 7.5 12 12l8-4.5', 'M12 12v9'],
         sequence: ['M4 6h3M4 12h3M4 18h3', 'M11 6h9M11 12h9M11 18h9'],
         close: ['M6 6l12 12', 'M18 6 6 18'],
-        mail: ['M3.5 6.5h17a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-17a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z', 'm3.2 7.4 8.8 5.8 8.8-5.8'],
+        mail: ['M4 5.5h16a2.5 2.5 0 0 1 2.5 2.5v8a2.5 2.5 0 0 1-2.5 2.5H4A2.5 2.5 0 0 1 1.5 16V8A2.5 2.5 0 0 1 4 5.5z', 'm2 7.2 10 6.6 10-6.6'],
         edit: ['M4 20h4L20 8l-4-4L4 16z', 'm14 6 4 4'],
         cleanup: ['m14 3 7 7-9 9-7-7z', 'm5 12-3 3 7 7 3-3', 'M14 22h7'],
         trash: ['M4 7h16', 'M9 7V4h6v3', 'M6 7l1 13h10l1-13', 'M10 11v6M14 11v6'],
@@ -9327,6 +9343,59 @@ ${disable}`,
     }
 
     /** Persistent top navigation shared by overview, workspace, and connections. */
+    /**
+     * 顶栏反馈入口：点开一个小面板，既能复制地址，也能交给系统邮件客户端。
+     * 直接挂 mailto 在桌面端可能被拦截而不给任何反馈，所以先展开面板。
+     * @param {{ t: (key: string) => string }} props
+     */
+    function FeedbackButton(props) {
+      const { t } = props
+      const [open, setOpen] = React.useState(false)
+      const [copied, setCopied] = React.useState(false)
+      const wrapRef = React.useRef(null)
+      const timerRef = React.useRef(null)
+      React.useEffect(() => () => {
+        if (timerRef.current !== null) clearTimeout(timerRef.current)
+      }, [])
+      React.useEffect(() => {
+        if (!open || typeof document === 'undefined') return undefined
+        const onDown = (event) => {
+          const node = wrapRef.current
+          if (node !== null && !node.contains(event.target)) setOpen(false)
+        }
+        const onKey = (event) => { if (event.key === 'Escape') setOpen(false) }
+        document.addEventListener('mousedown', onDown)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.removeEventListener('mousedown', onDown)
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [open])
+      const copy = () => {
+        copyText(FEEDBACK_EMAIL).then(() => {
+          setCopied(true)
+          if (timerRef.current !== null) clearTimeout(timerRef.current)
+          timerRef.current = setTimeout(() => setCopied(false), 1600)
+        }).catch(() => {})
+      }
+      return h('div', { className: 'hch-feedbackWrap', ref: wrapRef },
+        h('button', {
+          type: 'button',
+          className: 'hch-iconBtn hch-mailBtn',
+          onClick: () => setOpen((value) => !value),
+          title: t('settingsFeedback'),
+          'aria-label': t('settingsFeedback'),
+          'aria-expanded': open ? 'true' : 'false',
+        }, h(StudioIcon, { name: 'mail', size: 17 })),
+        open ? h('div', { className: 'hch-feedbackPop', role: 'dialog' },
+          h('div', { className: 'hch-feedbackPopTitle' }, t('settingsFeedback')),
+          h('code', { className: 'hch-feedbackPopMail' }, FEEDBACK_EMAIL),
+          h('div', { className: 'hch-feedbackPopActions' },
+            h('button', { type: 'button', className: 'hch-ctaSecondary hch-settingsBtn', onClick: copy },
+              copied ? t('settingsFeedbackCopied') : t('settingsFeedbackCopy')),
+            h('a', { className: 'hch-feedbackPopLink', href: `mailto:${FEEDBACK_EMAIL}` },
+              t('settingsFeedbackOpen')))) : null)
+    }
     function StudioTopNav(props) {
       const { t, active, onNavigate, theme, onToggleTheme, lang, onToggleLang, onSetLang } = props
       const navRef = React.useRef(null)
@@ -9360,12 +9429,7 @@ ${disable}`,
           item('connections', t('homeConnections')),
           item('settings', t('homeSettings'))),
         h('div', { className: 'hch-topRight' },
-          h('a', {
-            className: 'hch-iconBtn hch-mailBtn',
-            href: `mailto:${FEEDBACK_EMAIL}`,
-            title: t('settingsFeedback'),
-            'aria-label': t('settingsFeedback'),
-          }, h(StudioIcon, { name: 'mail', size: 15 })),
+          h(FeedbackButton, { t }),
           h('a', {
             className: 'hch-iconBtn hch-repoBtn',
             href: FEEDBACK_REPO,
