@@ -62,5 +62,13 @@
         "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
+  },
+  "author": {
+    "name": "qiuzhenchao",
+    "email": "517344244@163.com"
+  },
+  "bugs": {
+    "url": "https://github.com/qiuzhenchao/hgdb-convert-studio/issues",
+    "email": "517344244@163.com"
   }
 }
