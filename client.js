@@ -1349,7 +1349,6 @@ window.__ModuleLoader__.load({
       settingsFeedback: '反馈邮箱',
       settingsFeedbackCopy: '复制邮箱',
       settingsFeedbackCopied: '已复制',
-      settingsFeedbackOpen: '发邮件',
       settingsIssues: '问题跟踪',
       settingsIssuesHint: '可复现的缺陷也可以提到 GitHub Issues。',
       settingsRepository: 'GitHub 仓库',
@@ -2260,7 +2259,6 @@ window.__ModuleLoader__.load({
       settingsFeedback: 'Feedback',
       settingsFeedbackCopy: 'Copy address',
       settingsFeedbackCopied: 'Copied',
-      settingsFeedbackOpen: 'Compose email',
       settingsIssues: 'Issue tracker',
       settingsIssuesHint: 'Reproducible defects can also go to GitHub Issues.',
       settingsRepository: 'GitHub repository',
@@ -4219,18 +4217,15 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
   .hch-feedbackWrap { position: relative; display: flex; flex: none; }
   .hch-feedbackPop { position: absolute; top: 40px; right: 0; z-index: 60; display: flex; flex-direction: column; gap: 6px; width: 232px; padding: 14px; border: 1px solid rgba(221, 163, 124, 0.22); border-radius: 12px; background: #1b1512; box-shadow: 0 14px 34px rgba(0, 0, 0, 0.42); }
   .hch-feedbackPopTitle { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: #9a8c81; }
-  .hch-feedbackPopMail { font-size: 13px; line-height: 1.5; color: #f4e6da; word-break: break-all; user-select: all; }
-  .hch-feedbackPopActions { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
-  .hch-feedbackBtn { width: 100%; padding: 8px 10px; border: 1px solid rgba(221, 163, 124, 0.26); border-radius: 8px; background: rgba(255, 255, 255, 0.04); color: #e6dad2; font-size: 12.5px; line-height: 1.2; white-space: nowrap; cursor: pointer; transition: border-color .16s ease, background .16s ease, color .16s ease; }
+  .hch-feedbackPopMail { flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: 1.5; color: #f4e6da; word-break: break-all; user-select: all; }
+  .hch-feedbackPopRow { display: flex; align-items: center; gap: 8px; }
+  .hch-feedbackBtn { flex: none; padding: 5px 9px; border: 1px solid rgba(221, 163, 124, 0.26); border-radius: 7px; background: rgba(255, 255, 255, 0.04); color: #e6dad2; font-size: 12px; line-height: 1.2; white-space: nowrap; cursor: pointer; transition: border-color .16s ease, background .16s ease, color .16s ease; }
   .hch-feedbackBtn:hover { border-color: rgba(244, 159, 102, 0.46); background: rgba(241, 135, 64, 0.12); color: #ffffff; }
-  .hch-feedbackBtn[data-primary='true'] { border-color: rgba(241, 135, 64, 0.55); background: rgba(241, 135, 64, 0.16); color: #ffffff; }
-  .hch-feedbackBtn[data-primary='true']:hover { background: rgba(241, 135, 64, 0.26); }
   .hcs-app[data-theme='light'] .hch-feedbackPop { border-color: #e8e7e3; background: #ffffff; box-shadow: 0 12px 32px rgba(28, 25, 23, 0.16); }
   .hcs-app[data-theme='light'] .hch-feedbackPopTitle { color: #6b6a67; }
   .hcs-app[data-theme='light'] .hch-feedbackPopMail { color: #1c1917; }
   .hcs-app[data-theme='light'] .hch-feedbackBtn { border-color: #e8e7e3; background: #fdfbf8; color: #4b443d; }
   .hcs-app[data-theme='light'] .hch-feedbackBtn:hover { border-color: #f6cfae; background: #fdf1e7; color: #1c1917; }
-  .hcs-app[data-theme='light'] .hch-feedbackBtn[data-primary='true'] { border-color: #f0b78c; background: #fdf1e7; color: var(--hcs-brand-ink); }
 .hcs-app[data-theme='light'] .hch-settingsText { color: #4b443d; }
 .hcs-app[data-theme='light'] .hch-themeSwitch { border-color: #e8e7e3; background: #ffffff; }
 .hcs-app[data-theme='light'] .hch-themeSwitch button { color: #6b6a67; }
@@ -9394,19 +9389,13 @@ ${disable}`,
         }, h(StudioIcon, { name: 'mail', size: 17 })),
         open ? h('div', { className: 'hch-feedbackPop', role: 'dialog' },
           h('div', { className: 'hch-feedbackPopTitle' }, t('settingsFeedback')),
-          h('code', { className: 'hch-feedbackPopMail' }, FEEDBACK_EMAIL),
-          h('div', { className: 'hch-feedbackPopActions' },
+          h('div', { className: 'hch-feedbackPopRow' },
+            h('code', { className: 'hch-feedbackPopMail' }, FEEDBACK_EMAIL),
             h('button', {
               type: 'button',
-              className: 'hch-feedbackBtn',
-              'data-primary': 'true',
+              className: 'hch-feedbackBtn hch-feedbackCopy',
               onClick: copy,
-            }, copied ? t('settingsFeedbackCopied') : t('settingsFeedbackCopy')),
-            h('button', {
-              type: 'button',
-              className: 'hch-feedbackBtn',
-              onClick: () => { if (typeof window !== 'undefined') window.location.href = `mailto:${FEEDBACK_EMAIL}` },
-            }, t('settingsFeedbackOpen')))) : null)
+            }, copied ? t('settingsFeedbackCopied') : t('settingsFeedbackCopy')))) : null)
     }
     function StudioTopNav(props) {
       const { t, active, onNavigate, theme, onToggleTheme, lang, onToggleLang, onSetLang } = props
