@@ -1,6 +1,6 @@
 /**
  * Host half of HGDB Convert Studio: local routes for connection tests, object reading,
- * script execution and schema listing — every engine (Oracle / MySQL / SQL Server / HGDB V9)
+ * script execution and schema listing — every engine (Oracle / MySQL / DB2 / SQL Server / HGDB V9)
  * goes through the bundled JDBC drivers.
  */
 // @ts-check
@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 const DEFAULT_JAR = fileURLToPath(new URL('./drivers/postgresql.jar', import.meta.url))
 const DEFAULT_ORACLE_JAR = fileURLToPath(new URL('./drivers/oracle.jar', import.meta.url))
 const DEFAULT_MYSQL_JAR = fileURLToPath(new URL('./drivers/mysql.jar', import.meta.url))
+const DEFAULT_DB2_JAR = fileURLToPath(new URL('./drivers/db2.jar', import.meta.url))
 const DEFAULT_CLASSES = fileURLToPath(new URL('./tools/classes', import.meta.url))
 
 /** Host 侧插件版本：前端用它判断是否连到了旧实例。 */
@@ -25,7 +26,7 @@ const PLUGIN_VERSION = (() => {
   }
 })()
 
-/** @typedef {{jdbcJar?: string, classes?: string, mysqlJar?: string, hgdbOracleJar?: string, oracleJar?: string, hgdbOracleUrlPrefix?: string}} HostConfig */
+/** @typedef {{jdbcJar?: string, classes?: string, mysqlJar?: string, db2Jar?: string, hgdbOracleJar?: string, oracleJar?: string, hgdbOracleUrlPrefix?: string}} HostConfig */
 /** @typedef {{code: number | null, output: string, timedOut?: boolean}} JavaRunResult */
 /** @type {{at: string, version: string, kind: string, host: string, port: number, database: string, user: string, hasPassword: boolean, result: {ok: boolean, message: string} | null} | null} */
 let lastConnTest = null
@@ -144,6 +145,50 @@ export async function readMysqlObjects({ jar, classes, host, port, database, use
   if (objects === undefined) {
     const firstLine = run.output.split('\n').find(line => line.trim() !== '') ?? '读取失败'
     return { ok: false, message: `读取失败：${firstLine.slice(0, 200)}`, output: run.output.slice(-4000) }
+  }
+  return { ok: true, objects, ...readPageInfo(run.output), timings: javaTimings(run.output) }
+}
+
+/** First existing DB2 driver among the configured path and the bundled one. */
+/** @param {string | undefined} configured */
+function resolveDb2Jar(configured) {
+  return resolveJar(configured, DEFAULT_DB2_JAR)
+}
+
+/** JDBC URL for a DB2 LUW source; 50000 is the instance listener port. */
+/** @param {string} host @param {number} port @param {string} database */
+export function db2JdbcUrl(host, port, database) {
+  return `jdbc:db2://${host}:${port}/${database}`
+}
+
+/** Object types the DB2 reader understands. */
+export const DB2_OBJECT_TYPES = ['TABLE', 'VIEW', 'MATERIALIZED VIEW', 'FUNCTION', 'PROCEDURE', 'TRIGGER', 'SEQUENCE', 'TYPE', 'SYNONYM']
+
+/** Read objects (DDL) from one DB2 source schema. */
+/** @param {{jar: string, classes: string, host: string, port: number, database: string, user: string, password: string, schema: string, types: string[], limit: number, offset?: number, jobId?: string}} options */
+export async function readDb2Objects({ jar, classes, host, port, database, user, password, schema, types, limit, offset, jobId = '' }) {
+  const run = await runJavaClass({
+    jar,
+    classes,
+    mainClass: 'ReadDb2Objects',
+    args: [
+      '--url', db2JdbcUrl(host, port, database),
+      '--user', user,
+      '--password', password,
+      '--schema', schema,
+      '--limit', String(limit),
+      ...(offset === undefined ? [] : ['--offset', String(offset)]),
+      ...(types.length === 0 ? [] : ['--types', types.join(',')]),
+    ],
+    timeoutMs: 90000,
+    jobId,
+  })
+  const objects = run.code === 0 ? parseObjects(run.output) : undefined
+  if (objects === undefined) {
+    const lines = run.output.split('\n')
+    const detail = lines.find(line => line.includes('schema') && line.includes('系统'))
+      ?? lines.find(line => line.trim() !== '') ?? '读取失败'
+    return { ok: false, message: `读取失败：${detail.slice(0, 200)}`, output: run.output.slice(-4000) }
   }
   return { ok: true, objects, ...readPageInfo(run.output), timings: javaTimings(run.output) }
 }
@@ -322,7 +367,7 @@ function runJavaClass({ jar, classes, mainClass, args, timeoutMs = 45000, jobId 
       let javaArgs = args
       let env
       const passwordIndex = args.indexOf('--password')
-      const envPasswordClasses = ['ConnTest', 'ListSchemas', 'ReadDependencies', 'ReadMysqlObjects', 'ReadObjects', 'SqlBatchRunner']
+      const envPasswordClasses = ['ConnTest', 'ListSchemas', 'ReadDependencies', 'ReadDb2Objects', 'ReadMysqlObjects', 'ReadObjects', 'SqlBatchRunner']
       if (classes === DEFAULT_CLASSES && envPasswordClasses.includes(mainClass) && passwordIndex >= 0) {
         env = { ...process.env, HGS_JDBC_PASSWORD: args[passwordIndex + 1] }
         javaArgs = [...args.slice(0, passwordIndex), ...args.slice(passwordIndex + 2)]
@@ -748,7 +793,9 @@ export function apply(ctx, config = {}) {
           ? 'hgdb-oracle'
           : rawKind === 'mysql'
             ? 'mysql'
-            : rawKind === 'hgdb-mysql' ? 'hgdb-mysql' : 'hgdb'
+            : rawKind === 'db2'
+              ? 'db2'
+              : rawKind === 'hgdb-mysql' ? 'hgdb-mysql' : 'hgdb'
       if (host === '' || !Number.isInteger(port) || port <= 0 || port > 65535) {
         reply(res, 400, { ok: false, message: '需要有效的主机与端口' })
         return
@@ -767,6 +814,30 @@ export function apply(ctx, config = {}) {
           jar: kind === 'hgdb-mysql' ? [mysqlJar, jar].join(delimiter) : mysqlJar,
           classes,
           url: mysqlJdbcUrl(host, port, database),
+          user,
+          password,
+        })
+        replyTest(res, result)
+        return
+      }
+      if (kind === 'db2') {
+        if (user === '' || database === '') {
+          reply(res, 400, { ok: false, message: 'Db2 测试需要用户名与数据库名' })
+          return
+        }
+        if (password === '') {
+          replyTest(res, { ok: false, message: 'Db2 连接密码为空：请在连接管理重新输入密码并保存连接' })
+          return
+        }
+        const db2Jar = resolveDb2Jar(config.db2Jar)
+        if (db2Jar === undefined) {
+          replyTest(res, { ok: false, message: '未找到 Db2 JDBC 驱动（drivers/db2.jar）' })
+          return
+        }
+        const result = await runConnTest({
+          jar: db2Jar,
+          classes,
+          url: db2JdbcUrl(host, port, database),
           user,
           password,
         })
@@ -893,7 +964,45 @@ export function apply(ctx, config = {}) {
         return
       }
       const database = typeof body.database === 'string' ? body.database.trim() : ''
-      const kind = body.kind === 'mysql' ? 'mysql' : 'oracle'
+      const kind = body.kind === 'mysql' ? 'mysql' : body.kind === 'db2' ? 'db2' : 'oracle'
+      if (kind === 'db2') {
+        if (database === '') {
+          reply(res, 400, { ok: false, message: 'Db2 读取需要数据库名' })
+          return
+        }
+        if (password === '') {
+          reply(res, 400, { ok: false, message: 'Db2 连接密码为空：请在连接管理重新输入密码并保存连接' })
+          return
+        }
+        if (schema === '') {
+          reply(res, 400, { ok: false, message: 'Db2 读取需要 schema（Db2 的 schema 是对象命名空间，例如 DB2ADMIN）' })
+          return
+        }
+        const db2Jar = resolveDb2Jar(config.db2Jar)
+        if (db2Jar === undefined) {
+          reply(res, 500, { ok: false, message: '未找到 Db2 JDBC 驱动（drivers/db2.jar）' })
+          return
+        }
+        const types = Array.isArray(body.types)
+          ? body.types.filter((/** @type {unknown} */ item) => typeof item === 'string' && DB2_OBJECT_TYPES.includes(item))
+          : []
+        const result = await readDb2Objects({
+          jar: db2Jar,
+          classes,
+          host,
+          port,
+          database,
+          user,
+          password,
+          schema,
+          types,
+          limit,
+          offset,
+          jobId: readJobId,
+        })
+        reply(res, 200, result)
+        return
+      }
       if (kind === 'mysql') {
         if (database === '') {
           reply(res, 400, { ok: false, message: 'MySQL 读取需要数据库名' })
@@ -1252,7 +1361,23 @@ export function apply(ctx, config = {}) {
       })
       let run
       let items
-      if (kind === 'mysql') {
+      if (kind === 'db2') {
+        const db2Jar = resolveDb2Jar(config.db2Jar)
+        if (db2Jar === undefined) {
+          reply(res, 500, { ok: false, message: '未找到 Db2 JDBC 驱动（drivers/db2.jar）' })
+          return
+        }
+        if (password === '') {
+          reply(res, 400, { ok: false, message: 'Db2 连接密码为空：请在连接管理重新输入密码并保存连接' })
+          return
+        }
+        if (scope === '') {
+          reply(res, 400, { ok: false, message: 'Db2 依赖读取需要 schema' })
+          return
+        }
+        run = await runDeps(db2JdbcUrl(host, port, database), db2Jar)
+        items = run.code === 0 ? parseJsonArray(run.output) : undefined
+      } else if (kind === 'mysql') {
         const mysqlJar = resolveMysqlJar(config.mysqlJar)
         if (mysqlJar === undefined) {
           reply(res, 500, { ok: false, message: '未找到 MySQL JDBC 驱动（drivers/mysql.jar）' })

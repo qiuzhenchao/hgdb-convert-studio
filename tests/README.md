@@ -25,6 +25,9 @@
 | 本地转换回归 | `node --test --test-isolation=none tests/local-rules.test.mjs` | Oracle 和 MySQL 正则规则清单、兼容路线、边界值、注释和字符串保护 |
 | Oracle 源库 | `OracleSourceMatrix.java` | 绑定参数、游标、集合、XML、数据类型及错误码 |
 | MySQL 源库 | `MysqlSourceMatrix.java` | 分页、空字符串、空值和时间精度，此入口默认校验 TLS |
+| Db2 源库 | `Db2SourceMatrix.java` | 在业务 schema 内建表/索引/视图/序列/触发器/过程/函数/类型/同义词，验证 `ReadDb2Objects` 重建的 DDL、comments 与依赖（`ReadDependencies`） |
+| Db2 全量夹具 | `Db2FullFixture.java`、`db2full-parity.sql`、`QueryRunner.java` | 52 个对象（全部常用类型/约束/索引/序列/视图/MQT/触发器/过程/函数/类型/同义词）建库灌数；转换后在目标库执行，并用同一批查询对比两边结果 |
+| Db2 Host 路由 | `db2-host-route.mjs` | 直接调用 `apply(ctx)` 注册的 `/test` / `/read-objects` / `/dependencies` 路由，验证 Host 侧 Db2 支持（需要可用的 Db2 实例） |
 | HGDB 三种兼容模式 | `hgdb-read-only-cases.json` 和 `HgdbReadOnlyMatrix.java` | 原生兼容语法与已确认的差异 |
 | HGDB MySQL 专用转换 | `generate-hgdb-mysql-cases.mjs` 和 `HgdbReadOnlyMatrix.java` | 顶层与嵌套 JSON 路径、排序规则替换 |
 | HGDB PG 只读回归 | `generate-hgdb-pg-cases.mjs` 和 `HgdbReadOnlyMatrix.java` | 使用当前工作台规则生成查询，再检查目标返回值 |
@@ -51,6 +54,41 @@ try {
     if (Test-Path -LiteralPath $matrix) { Remove-Item -LiteralPath $matrix }
 }
 ```
+
+## 复跑 Db2 源库
+
+```powershell
+$env:DSH_DB2_PASSWORD = '<db2 密码>'
+java -cp 'drivers/db2.jar;tools/classes;tests' Db2SourceMatrix 'jdbc:db2://127.0.0.1:50000/test' db2admin DB2ADMIN
+if ($LASTEXITCODE) { throw 'Db2 reader verification failed' }
+```
+
+`Db2SourceMatrix` 会在给定 schema（默认用 `DB2ADMIN`）里先删后建一套固定命名的对象，并对 `ReadDb2Objects` 的 JSON 输出做断言（类型、IDENTITY 选项、PK/UK/FK/CHECK、索引、视图、序列、触发器、过程、函数、DISTINCT TYPE、SYNONYM、注释）。只应对获准实测的实例运行。
+
+## 复跑 Db2 全量夹具
+
+`Db2FullFixture` 在 `DB2ADMIN` 下建 52 个对象（13 表 / 8 视图 / 1 MQT / 5 序列 / 7 过程 / 6 函数 / 6 触发器 / 3 类型 / 3 同义词）并灌入种子数据，重复执行会先删后建。测试源码用 `java xxx.java` 直接启动，需要 **Java 11+**（插件运行时的 Host 工具类仍是 Java 8 字节码）：
+
+```powershell
+$env:DSH_DB2_PASSWORD = '<db2 密码>'
+java -cp 'drivers/db2.jar;tests' tests/Db2FullFixture.java `
+  'jdbc:db2://127.0.0.1:50000/test' db2admin
+if ($LASTEXITCODE) { throw 'Db2 full fixture failed' }
+```
+
+然后在工作台「读取 → 本地转换 → 批量执行」到目标 schema（联调使用 `db2full`），或按 `docs/DB2-VERIFICATION.md` 的步骤用 `ReadDb2Objects` + `SqlBatchRunner` 跑。
+
+两侧结果对比使用通用执行器 `QueryRunner.java`（输出 TSV，NULL 为 `\N`）：
+
+```powershell
+$cp = 'drivers/db2.jar;drivers/postgresql.jar;tests'
+java -cp $cp tests/QueryRunner.java --url 'jdbc:db2://127.0.0.1:50000/test' `
+  --user db2admin --password $env:DSH_DB2_PASSWORD --file tests/db2full-parity.sql
+java -cp $cp tests/QueryRunner.java --url 'jdbc:postgresql://HOST:PORT/highgo' `
+  --user highgo --password $env:HGS_JDBC_PASSWORD --file db2full-parity.pg.sql
+```
+
+`db2full-parity.pg.sql` 由 `node tests/build-db2-parity-pg.mjs` 生成（schema 换成目标名、去掉 `SYSIBM.SYSDUMMY1`、处理 `TABLE()` 表函数与 `FETCH FIRST`）。18 条查询覆盖 JOIN、ROLLUP、窗口、视图、MQT、标量/表函数、分页、CTE、日期运算、IN 子查询与自连接；最近一次联调两侧输出逐字节一致。
 
 ## 已复现的兼容差异
 

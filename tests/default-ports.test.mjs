@@ -37,3 +37,7 @@ test('MySQL-compatible target and MySQL source default to 3306', () => {
   assert.equal(defaultPortFor('hgdb-mysql'), '3306')
   assert.equal(defaultPortFor('mysql'), '3306')
 })
+
+test('Db2 source defaults to the instance listener port 50000', () => {
+  assert.equal(defaultPortFor('db2'), '50000')
+})

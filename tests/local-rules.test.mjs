@@ -549,3 +549,11 @@ CREATE OR REPLACE TRIGGER test.trg_erp_sret_audit BEFORE INSERT ON test.sret_aud
   assert.deepEqual(flags(`DROP TRIGGER IF EXISTS trg_x ON test.t;
 CREATE OR REPLACE TRIGGER trg_y BEFORE INSERT ON test.t FOR EACH ROW BEGIN NULL; END;`), ['TRIGGER:trg_x:false'])
 })
+
+test('dependency scan ignores SQL types and Db2 system pseudo tables', () => {
+  const { dependencyRefsOf } = __deps
+  assert.equal(dependencyRefsOf('CREATE DOMAIN d AS varchar(4)', new Set()).map(item => item.name).join(','), '')
+  assert.equal(dependencyRefsOf('CREATE DOMAIN m AS numeric(12,2)', new Set()).map(item => item.name).join(','), '')
+  assert.equal(dependencyRefsOf('CREATE VIEW v AS SELECT 1 FROM SYSIBM.SYSDUMMY1', new Set()).map(item => item.name).join(','), '')
+  assert.equal(dependencyRefsOf('SELECT CAST(x AS decimal(10,2)) FROM SYSIBM.SYSDUMMY1', new Set()).map(item => item.name).join(','), '')
+})

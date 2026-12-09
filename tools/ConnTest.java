@@ -41,6 +41,7 @@ public class ConnTest {
         loadDriver("org.postgresql.Driver");
         loadDriver("oracle.jdbc.OracleDriver");
         loadDriver("com.mysql.cj.jdbc.Driver");
+        loadDriver("com.ibm.db2.jcc.DB2Driver");
         try (Connection connection = DriverManager.getConnection(url, user, pass)) {
             System.out.println("OK");
         }

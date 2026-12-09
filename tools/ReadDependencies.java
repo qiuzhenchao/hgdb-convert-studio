@@ -31,7 +31,8 @@ public class ReadDependencies {
     private static final int MAX_DDL = 20000;
 
     private static final Set<String> SYSTEM_SCHEMAS = new LinkedHashSet<String>(java.util.Arrays.asList(
-        "sys", "information_schema", "performance_schema", "mysql", "pg_catalog", "pg_toast", "public"));
+        "sys", "information_schema", "performance_schema", "mysql", "pg_catalog", "pg_toast", "public",
+        "sysibm", "syscat", "sysstat", "sysfun", "sysproc", "sysibmadm", "nullid", "sqlj"));
 
     public static void main(String[] argv) throws Exception {
         String url = null, user = null, pass = System.getenv("HGS_JDBC_PASSWORD"), schema = null, name = null, names = null, ddlOf = null, typeHint = null;
@@ -60,13 +61,19 @@ public class ReadDependencies {
             return;
         }
         boolean mysql = url.startsWith("jdbc:mysql:");
+        boolean db2 = url.startsWith("jdbc:db2:");
         try {
-            Class.forName(mysql ? "com.mysql.cj.jdbc.Driver" : "org.postgresql.Driver");
+            Class.forName(mysql ? "com.mysql.cj.jdbc.Driver"
+                : db2 ? "com.ibm.db2.jcc.DB2Driver" : "org.postgresql.Driver");
         } catch (Throwable ignored) {
             // 驱动缺失时由 DriverManager 抛出更明确的错误
         }
         try (Connection conn = DriverManager.getConnection(url, user, pass)) {
-            String dbName = schema == null || schema.trim().isEmpty() ? conn.getCatalog() : schema.trim();
+            String dbName = schema == null || schema.trim().isEmpty()
+                ? (db2 ? defaultDb2Schema(conn, user) : conn.getCatalog())
+                : schema.trim();
+            // Db2 未加引号的对象名在目录里大写；用户填 db2admin 时按大写解析
+            if (db2) dbName = dbName.toUpperCase(Locale.ROOT);
             if (ddlOnly) {
                 // 单个对象的 DDL（供依赖行按需展开）
                 String objectName = ddlOf;
@@ -79,6 +86,9 @@ public class ReadDependencies {
                         resolvedType = known.getOrDefault(objectName.toLowerCase(Locale.ROOT), "TABLE");
                     }
                     ddl = mysqlDdl(conn, dbName, objectName.toLowerCase(Locale.ROOT), resolvedType);
+                } else if (db2) {
+                    if (resolvedType.isEmpty()) resolvedType = db2ObjectType(conn, dbName, objectName);
+                    ddl = ReadDb2Objects.buildDdl(conn, dbName, resolvedType, objectName);
                 } else {
                     if (resolvedType.isEmpty()) resolvedType = "TABLE";
                     ddl = oracleDdl(conn, dbName, objectName, resolvedType);
@@ -96,7 +106,7 @@ public class ReadDependencies {
                     Set<String> catalogs = new LinkedHashSet<String>();
                     Map<String, String> found = mysql
                         ? mysqlDependencyTypes(conn, dbName, objectName, catalogs::add)
-                        : oracleDependencyTypes(conn, dbName, objectName);
+                        : db2 ? db2DependencyTypes(conn, dbName, objectName) : oracleDependencyTypes(conn, dbName, objectName);
                     if (!firstObject) out.append(',');
                     firstObject = false;
                     out.append("{\"object\":").append(quote(objectName))
@@ -127,7 +137,7 @@ public class ReadDependencies {
             }
             List<String[]> deps = mysql
                 ? mysqlDependencies(conn, dbName, name)
-                : oracleDependencies(conn, dbName, name);
+                : db2 ? db2Dependencies(conn, dbName, name) : oracleDependencies(conn, dbName, name);
             if (deps.size() > MAX_ITEMS) System.err.println("DEPENDENCY_RESULT_TRUNCATED");
             StringBuilder json = new StringBuilder("[");
             int count = 0;
@@ -383,6 +393,121 @@ public class ReadDependencies {
         } catch (SQLException error) {
             throw new SQLException("Oracle dependency catalog query failed: " + error.getMessage(), error);
         }
+    }
+
+    /** Db2 未显式给 schema 时，用连接 schema 或用户名（Db2 里用户名通常就是默认 schema）。 */
+    private static String defaultDb2Schema(Connection conn, String user) {
+        try {
+            String current = conn.getSchema();
+            if (current != null && !current.trim().isEmpty()) return current.trim();
+        } catch (Throwable ignored) {
+            // 老驱动没有 getSchema
+        }
+        return user.toUpperCase(Locale.ROOT);
+    }
+
+    /** 类型码 → 工作台对象类型；TY 来自 SYSCAT.TABLES/TABDEP 的 BTYPE。 */
+    private static String db2TypeOfCode(String code) {
+        if (code == null) return "TABLE";
+        switch (code.trim().toUpperCase(Locale.ROOT)) {
+            case "V": return "VIEW";
+            case "S": return "MATERIALIZED VIEW";
+            case "A": return "SYNONYM";
+            case "F": return "FUNCTION";
+            case "P": return "PROCEDURE";
+            case "T": return "TABLE";
+            default: return "TABLE";
+        }
+    }
+
+    private static String db2ObjectType(Connection conn, String schema, String name) {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT TYPE FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TABNAME = ?")) {
+            ps.setString(1, schema);
+            ps.setString(2, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return db2TypeOfCode(rs.getString(1));
+            }
+        } catch (SQLException ignored) {
+            // 继续用其它目录判断
+        }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT 'TRIGGER' FROM SYSCAT.TRIGGERS WHERE TRIGSCHEMA = ? AND TRIGNAME = ?")) {
+            ps.setString(1, schema);
+            ps.setString(2, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return "TRIGGER";
+            }
+        } catch (SQLException ignored) {
+            // 下一个目录
+        }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT ROUTINETYPE FROM SYSCAT.ROUTINES WHERE ROUTINESCHEMA = ? AND ROUTINENAME = ?"
+                    + " AND ORIGIN <> 'S' FETCH FIRST 1 ROW ONLY")) {
+            ps.setString(1, schema);
+            ps.setString(2, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return "P".equals(rs.getString(1)) ? "PROCEDURE" : "FUNCTION";
+            }
+        } catch (SQLException ignored) {
+            // 类型未知时按表处理
+        }
+        return "TABLE";
+    }
+
+    private static Map<String, String> db2DependencyTypes(Connection conn, String schema, String name) {
+        Map<String, String> found = new LinkedHashMap<String, String>();
+        // 表 / 视图 / MQT 的对象级依赖（SYSCAT.TABDEP）
+        collectDb2Catalog(conn, found, schema, name,
+            "SELECT BTYPE, BSCHEMA, BNAME FROM SYSCAT.TABDEP WHERE TABSCHEMA = ? AND TABNAME = ?");
+        // 外键：引用表必须先建
+        collectDb2Catalog(conn, found, schema, name,
+            "SELECT 'T', REFTABSCHEMA, REFTABNAME FROM SYSCAT.REFERENCES WHERE TABSCHEMA = ? AND TABNAME = ?");
+        // 例程体依赖
+        collectDb2Catalog(conn, found, schema, name,
+            "SELECT BTYPE, BSCHEMA, BNAME FROM SYSCAT.ROUTINEDEP WHERE ROUTINESCHEMA = ? AND ROUTINENAME = ?");
+        // 触发器体依赖
+        collectDb2Catalog(conn, found, schema, name,
+            "SELECT BTYPE, BSCHEMA, BNAME FROM SYSCAT.TRIGDEP WHERE TRIGSCHEMA = ? AND TRIGNAME = ?");
+        return found;
+    }
+
+    private static void collectDb2Catalog(Connection conn, Map<String, String> found, String schema, String name,
+                                          String sql) {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, schema);
+            ps.setString(2, name);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String type = rs.getString(1);
+                    String refSchema = rs.getString(2);
+                    String refName = rs.getString(3);
+                    if (refName == null || refName.trim().isEmpty()) continue;
+                    String refSchemaText = refSchema == null ? "" : refSchema.trim();
+                    if (refSchemaText.equalsIgnoreCase(schema) && refName.equalsIgnoreCase(name)) continue;
+                    if (SYSTEM_SCHEMAS.contains(refSchemaText.toLowerCase(Locale.ROOT))) continue;
+                    found.putIfAbsent(refName.trim(), db2TypeOfCode(type));
+                }
+            }
+        } catch (SQLException ignored) {
+            // 目录视图在旧版本上可能缺列，能拿到多少算多少
+        }
+    }
+
+    private static List<String[]> db2Dependencies(Connection conn, String schema, String name) {
+        Map<String, String> found = db2DependencyTypes(conn, schema, name);
+        List<String[]> out = new ArrayList<String[]>();
+        for (Map.Entry<String, String> entry : found.entrySet()) {
+            String ddl = "";
+            try {
+                String built = ReadDb2Objects.buildDdl(conn, schema, entry.getValue(), entry.getKey());
+                ddl = built == null ? "" : clip(built);
+            } catch (Exception ignored) {
+                // 取不到 DDL 时依赖名仍然可用
+            }
+            out.add(new String[] {entry.getKey(), entry.getValue(), ddl});
+        }
+        return out;
     }
 
     private static String clip(String value) {

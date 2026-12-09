@@ -145,7 +145,7 @@ window.__ModuleLoader__.load({
       }
     }
     function backupConversionRoute(route) {
-      if (!route || !['oracle', 'mysql', 'sqlserver'].includes(route.engine)
+      if (!route || !['oracle', 'mysql', 'db2', 'sqlserver'].includes(route.engine)
         || !COMPAT_MODES.includes(route.target) || typeof route.schema !== 'string') return undefined
       return { engine: route.engine, target: route.target, schema: route.schema }
     }
@@ -840,11 +840,15 @@ window.__ModuleLoader__.load({
       return next
     }
 
-    const DEPS_KEY = 'hgdb-convert-studio.deps.v6'
+    const DEPS_KEY = 'hgdb-convert-studio.deps.v7'
     const dependencySourceName = file => file.sourceObjectName ?? String(file.name ?? '').replace(/\.sql$/i, '').trim()
     const dependencySchema = (conn, schema) => conn.kind === 'mysql'
       ? conn.database || ''
-      : (schema ?? '').trim() || conn.schema || ''
+      // Db2 的 schema 是对象命名空间，取连接上的默认 schema（用户名兜底），
+      // 不能用任务的 schema：那是目标库 schema（例如 db2full），在 Db2 里通常不存在。
+      : conn.kind === 'db2'
+        ? (conn.schema || conn.user || (schema ?? '').trim() || '').trim()
+        : (schema ?? '').trim() || conn.schema || ''
     const dependencySource = (file, conn, schema) => JSON.stringify([
       file.taskId, file.sourceId, file.sourceReadKey, file.objType, dependencySourceName(file),
       executionDestination(conn, dependencySchema(conn, schema)),
@@ -1136,6 +1140,7 @@ window.__ModuleLoader__.load({
       connSavedMemoryOnly: '连接已保存在内存，但密码无法加密持久化（浏览器缺少 Web Crypto / IndexedDB）；刷新后会要求重新输入密码',
       passwordUnreadable: '原保存的密码无法解密（浏览器密钥可能已丢失），请重新输入密码。',
       passwordSavedHint: '已保存密码',
+      connPasswordMissing: '连接密码为空（或无法解密）：请在「连接管理」重新输入密码并保存后再读取',
       connCancel: '取消',
       confirm: '确定',
       cancel: '取消',
@@ -1145,11 +1150,13 @@ window.__ModuleLoader__.load({
       connKindOracle: 'Oracle',
       connKindHgdb: 'HGDB V9',
       connKindMysql: 'MySQL',
+      connKindDb2: 'Db2',
       connKindHgdbMysql: 'HGDB-V9-MySQL',
       connKindHgdbPostgresql: 'HGDB-V9-PostgreSQL',
       connKindPostgresql: 'PostgreSQL',
       connKindHgdbOracle: 'HGDB-V9-Oracle',
       connSchemaForMysql: '默认 schema（库名）',
+      connSchemaDb2Placeholder: '例如 DB2ADMIN',
       copyResult: '复制',
       treeExpandAll: '展开全部',
       treeCollapseAll: '折叠全部',
@@ -2046,6 +2053,7 @@ window.__ModuleLoader__.load({
       connSavedMemoryOnly: 'Connection kept in memory only: the browser cannot encrypt the password (Web Crypto / IndexedDB unavailable), so it will have to be entered again after a reload.',
       passwordUnreadable: 'The saved password could not be decrypted (the browser key may be gone). Enter it again.',
       passwordSavedHint: 'Password saved',
+      connPasswordMissing: 'Connection password is empty or unreadable: re-enter and save it in Connections before reading.',
       connCancel: 'Cancel',
       confirm: 'OK',
       cancel: 'Cancel',
@@ -2055,11 +2063,13 @@ window.__ModuleLoader__.load({
       connKindOracle: 'Oracle',
       connKindHgdb: 'HGDB V9',
       connKindMysql: 'MySQL',
+      connKindDb2: 'Db2',
       connKindHgdbMysql: 'HGDB-V9-MySQL',
       connKindHgdbPostgresql: 'HGDB-V9-PostgreSQL',
       connKindPostgresql: 'PostgreSQL',
       connKindHgdbOracle: 'HGDB-V9-Oracle',
       connSchemaForMysql: 'Default schema (database)',
+      connSchemaDb2Placeholder: 'e.g. DB2ADMIN',
       copyResult: 'Copy',
       treeExpandAll: 'Expand all',
       treeCollapseAll: 'Collapse all',
@@ -2781,6 +2791,7 @@ window.__ModuleLoader__.load({
     function buildSinglePrompt({ sql, objectType, schema, compat, engine, drop, target }) {
       if (engine === 'sqlserver') return buildSqlServerPrompt({ sql, schema, drop })
       if (engine === 'mysql') return buildMysqlPrompt({ sql, schema, drop, target })
+      if (engine === 'db2') return buildDb2Prompt({ sql, schema, drop, target })
       const typeNames = {
         auto: '自动识别（先判断对象类型）',
         fn: '函数 FUNCTION',
@@ -2940,6 +2951,45 @@ window.__ModuleLoader__.load({
       ].join('\n')
     }
 
+    /** Prompt for one Db2 object → HGDB V9（PostgreSQL / HGDB-PG，标准语法）。 */
+    function buildDb2Prompt({ sql, schema, drop, target }) {
+      return [
+        '你是 Db2 for LUW→瀚高 HGDB V9 转换智能体。目标端是 HGDB-V9-PostgreSQL / PostgreSQL（PG 协议，按标准语法执行），请把下面的 Db2 对象完整改写为可执行 SQL。',
+        '',
+        '## 转换约束',
+        `1. 目标 schema：${String(schema ?? '').trim() || '沿用源 schema（未指定）'}`,
+        '2. 不使用 Oracle 兼容模式：全部按 HGDB V9 标准写法输出。',
+        '3. 标识符：去掉 Db2 的大写双引号，统一小写无引号；保留字或必须区分大小写时才加双引号，全链路一致。',
+        '4. 语义等价优先：IDENTITY、CHAR 定长补空格、TIMESTAMP 精度、FETCH FIRST、NULL 与空串、提交语义、SQL PL 的异常处理都必须显式处理。',
+        '5. 输出完整可执行 SQL，不要用省略号或伪代码。',
+        ...(drop === true
+          ? ['6. 生成删除语句：在 CREATE 之前输出对应的 DROP ... IF EXISTS（表/视图/序列/函数/过程/触发器/域），函数与过程带输入参数类型。']
+          : []),
+        '7. 这是单对象转换：直接给出结果，不要调用任何工具、不要读取技能文件、不要创建待办或中间文件。',
+        '',
+        '## 必做映射',
+        '类型：SMALLINT/INTEGER/BIGINT 原样；DECIMAL/NUMERIC(p,s)→NUMERIC(p,s)；DECFLOAT→NUMERIC(34)；REAL→REAL；DOUBLE/FLOAT→DOUBLE PRECISION；CHAR/CHARACTER(n)→CHAR(n)；VARCHAR(n)→VARCHAR(n)；GRAPHIC/VARGRAPHIC→CHAR/VARCHAR；CLOB/DBCLOB→TEXT；BLOB→BYTEA；BINARY/VARBINARY 与 FOR BIT DATA→BYTEA；DATE/TIME/TIMESTAMP→同名；XML→XML；BOOLEAN→BOOLEAN；ROWID→TEXT（标注语义差异）。',
+        'IDENTITY：GENERATED ALWAYS/BY DEFAULT AS IDENTITY (START WITH … INCREMENT BY … MINVALUE … MAXVALUE … CACHE …) 保留为 PG 原生 IDENTITY 子句；需要兼容旧数据写入时用 BY DEFAULT。',
+        '表级选项：IN <tablespace>、ORGANIZE BY ROW/COLUMN、DATA CAPTURE、COMPRESS、CCSID、AUDIT 全部删除；ORGANIZE BY COLUMN 需改为列存方案并标注。',
+        '约束与索引：PK/UNIQUE/FK/CHECK 保留；CREATE [UNIQUE] INDEX 改为 PG CREATE INDEX，去掉 INCLUDE、ALLOW REVERSE SCANS、CLUSTER、COMPRESS、PCTFREE；Db2 的索引名在 schema 内唯一，PG 里索引名同样在 schema 内唯一，注意冲突。',
+        '序列：CREATE SEQUENCE 保留 AS SMALLINT/INTEGER/BIGINT、START WITH、INCREMENT BY、MINVALUE、MAXVALUE、CACHE、CYCLE/NO CYCLE；去掉 ORDER/NO ORDER；NEXT VALUE FOR → nextval(\'schema.seq\')，PREVIOUS VALUE FOR → currval(...)。',
+        'DISTINCT TYPE → CREATE DOMAIN（标注语义差异）；结构化类型/数组类型需改写并标注；SYNONYM 无等价物，改为视图或调整 search_path。',
+        '查询方言：CURRENT DATE/TIME/TIMESTAMP → CURRENT_DATE/LOCALTIME/CURRENT_TIMESTAMP；FETCH FIRST n ROWS ONLY → LIMIT n；SYSIBM.SYSDUMMY1 删除；VALUES (expr) → SELECT expr；VARCHAR_FORMAT → TO_CHAR（格式串需按 PG 重写）；LOCATE(a,b) → POSITION(a IN b)；DAYS/TIMESTAMPDIFF/JULIAN_DAY 等用日期运算重写。',
+        'SQL PL：过程/函数改为 PL/pgSQL；DECLARE 段前置；SET x = expr → x := expr；SELECT ... INTO 保留；IF ... THEN ... ELSE ... END IF 对齐 PG；CALL 保留；Db2 的 HANDLER/RESIGNAL/ITERATE/LEAVE/GOTO 没有直接等价物，需改写为 EXCEPTION 块或循环控制并标注。',
+        '触发器：Db2 行级触发器改写为 RETURNS trigger 的 PL/pgSQL 函数 + 独立 CREATE TRIGGER；REFERENCING NEW AS N / OLD AS O 的列引用改为 NEW./OLD.；按事件返回 NEW 或 OLD。语句级触发器（FOR EACH STATEMENT）无直接等价物，需改写并标注。',
+        '',
+        '## 输出格式',
+        '1. 转换后的完整 SQL（用 ```sql 代码块）',
+        '2. 仅在有转换风险时附一条简短说明',
+        '3. 不要附加「未连库验证」「需实测确认」之类的免责声明、结语或验证说明。',
+        '',
+        '## 源 SQL',
+        '```sql',
+        sql.trim(),
+        '```',
+      ].join('\n')
+    }
+
     /** Keep only the SQL body from an online-conversion reply and mark its origin. */
     function onlineSqlResult(text) {
       const fence = /```[ \t]*([a-zA-Z]*)[ \t]*\r?\n([\s\S]*?)```/g
@@ -3085,7 +3135,7 @@ window.__ModuleLoader__.load({
       const prompt = React.useMemo(
         () =>
           mode === 'single'
-            ? buildSinglePrompt({ sql, objectType, schema, compat, engine: looksLikeMysql(sql) ? 'mysql' : 'oracle', drop: readDropStatements() })
+            ? buildSinglePrompt({ sql, objectType, schema, compat, engine: looksLikeMysql(sql) ? 'mysql' : looksLikeDb2(sql) ? 'db2' : 'oracle', drop: readDropStatements() })
             : buildBatchPrompt({ srcDir, outDir, schema, compat }),
         [mode, sql, objectType, schema, compat, srcDir, outDir],
       )
@@ -5900,12 +5950,17 @@ button.hcs-depsJump:hover { background: color-mix(in srgb, var(--hcs-brand) 12%,
     /** MySQL source object types: no packages, types, sequences, synonyms or Oracle jobs. */
     const MYSQL_OBJECT_TYPES = ['TABLE', 'VIEW', 'FUNCTION', 'PROCEDURE', 'TRIGGER', 'EVENT']
 
+    /** Db2 source object types: SQL PL routines, triggers, sequences, distinct types and synonyms. */
+    const DB2_OBJECT_TYPES = ['TABLE', 'VIEW', 'MATERIALIZED VIEW', 'FUNCTION', 'PROCEDURE', 'TRIGGER', 'SEQUENCE', 'TYPE', 'SYNONYM']
+
     /** Union kept for stored state and task filters; the wizard uses the per-engine list. */
-    const ALL_OBJECT_TYPES = [...OBJECT_TYPES, ...MYSQL_OBJECT_TYPES.filter(type => !OBJECT_TYPES.includes(type))]
+    const ALL_OBJECT_TYPES = [...OBJECT_TYPES, ...MYSQL_OBJECT_TYPES.filter(type => !OBJECT_TYPES.includes(type)), ...DB2_OBJECT_TYPES.filter(type => !OBJECT_TYPES.includes(type))]
 
     /** Which object types one source engine can read. */
     function objectTypesFor(kind) {
-      return kind === 'mysql' ? MYSQL_OBJECT_TYPES : OBJECT_TYPES
+      if (kind === 'mysql') return MYSQL_OBJECT_TYPES
+      if (kind === 'db2') return DB2_OBJECT_TYPES
+      return OBJECT_TYPES
     }
 
     /** Localised display names for the object types above. */
@@ -6452,8 +6507,11 @@ ${disable}`,
     function convertLocally(source, options = {}) {
       const engine = options.engine === 'mysql' || (options.engine === undefined && looksLikeMysql(source))
         ? 'mysql'
-        : 'oracle'
+        : options.engine === 'db2' || (options.engine === undefined && looksLikeDb2(source))
+          ? 'db2'
+          : 'oracle'
       if (engine === 'mysql') return withDropStatement(convertMysqlLocally(source, options), options)
+      if (engine === 'db2') return withDropStatement(convertDb2Locally(source, options), options)
       const objects = splitOracleObjectScript(source)
       if (objects.length > 1) {
         const applied = new Map()
@@ -6722,9 +6780,11 @@ ${disable}`,
       if (kind === 'TRIGGER') {
         const onMatch = DROP_ON.exec(String(text ?? ''))
         if (onMatch === null) return ''
-        if (compat) return oracleTriggerDrop(name, onMatch[1].replace(/\s+/g, ''))
+        // PG 的触发器名不能带 schema；Oracle 兼容模式沿用带 schema 的写法
+        const triggerName = target === 'pg' && !compat ? name.split('.').at(-1) : name
+        if (compat) return oracleTriggerDrop(triggerName, onMatch[1].replace(/\s+/g, ''))
         // PG 原生要求 DROP TRIGGER ... ON <表>
-        return `DROP TRIGGER IF EXISTS ${name} ON ${onMatch[1].replace(/\s+/g, '')};\n`
+        return `DROP TRIGGER IF EXISTS ${triggerName} ON ${onMatch[1].replace(/\s+/g, '')};\n`
       }
       // INDEX 没有 IF EXISTS 之外的依赖问题，也不需要 CASCADE
       const tail = kind === 'INDEX' ? '' : cascade
@@ -7013,6 +7073,23 @@ ${disable}`,
       { id: 'sql.limitOffset', pattern: /\bLIMIT\s+(\d+)\s*,\s*(\d+)/gi, replace: 'LIMIT $2 OFFSET $1' },
     ]
 
+    /** 只用于提示、不自动改写的 Db2 特征（转换后仍出现就该复核）。 */
+    const DB2_WARNINGS = [
+      { id: 'db2.identity', pattern: /\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY\b/i },
+      { id: 'db2.fetchFirst', pattern: /\bFETCH\s+FIRST\s+\d+\s+ROWS?\s+ONLY\b/i },
+      { id: 'db2.sysdummy1', pattern: /\bSYSIBM\.SYSDUMMY1\b/i },
+      { id: 'db2.decfloat', pattern: /\bDECFLOAT\b/i },
+      { id: 'db2.graphic', pattern: /\b(?:VARGRAPHIC|GRAPHIC|DBCLOB)\b/i },
+      { id: 'db2.forBitData', pattern: /\bFOR\s+BIT\s+DATA\b/i },
+      { id: 'db2.mqt', pattern: /\bMATERIALIZED\s+QUERY\s+TABLE\b/i },
+      { id: 'db2.statementTrigger', pattern: /\bFOR\s+EACH\s+STATEMENT\b/i },
+      { id: 'db2.triggerCommit', pattern: /\bCOMMIT\b/i },
+      { id: 'db2.synonym', pattern: /\bCREATE\s+(?:OR\s+REPLACE\s+)?SYNONYM\b/i },
+      { id: 'db2.routine', pattern: /\bMODE\s+DB2SQL\b|\bLANGUAGE\s+SQL\b/i },
+      { id: 'db2.tableOptions', pattern: /\bORGANIZE\s+BY\s+(?:ROW|COLUMN)\b|\bIN\s+"?USERSPACE\d*"?/i },
+      { id: 'db2.indexInclude', pattern: /\bINCLUDE\s*\(/i },
+    ]
+
     /** 只用于提示、不自动改写的 MySQL 特征。 */
     const MYSQL_WARNINGS = [
       { id: 'unsigned', pattern: /\bUNSIGNED\b/i },
@@ -7103,6 +7180,30 @@ ${disable}`,
       'mysql.dropTrigger': { cat: 'syntax', label: 'DROP TRIGGER → DROP FUNCTION ... CASCADE' },
       'mysql.simpleFunction': { cat: 'plsql', label: '单语句 RETURN 函数原样保留' },
       'mysql.routine': { cat: 'plsql', label: '例程 → plmysql / PL-pgSQL 外壳' },
+      // Db2 类型与对象
+      'db2.decfloat': { cat: 'type', label: 'DECFLOAT → NUMERIC(34)', level: 'warn' },
+      'db2.forBitData': { cat: 'type', label: 'FOR BIT DATA → BYTEA', level: 'warn' },
+      'db2.graphic': { cat: 'type', label: 'GRAPHIC / VARGRAPHIC → CHAR / VARCHAR', level: 'warn' },
+      'db2.rowid': { cat: 'type', label: 'ROWID → TEXT', level: 'warn' },
+      'db2.unknownType': { cat: 'type', label: '未知 Db2 类型需人工确认', level: 'high' },
+      'db2.generatedColumn': { cat: 'type', label: '生成列 → STORED 生成列', level: 'warn' },
+      'db2.distinctType': { cat: 'object', label: 'DISTINCT TYPE → CREATE DOMAIN', level: 'warn' },
+      'db2.structuredType': { cat: 'object', label: '结构化类型无直接等价物', level: 'high' },
+      'db2.synonym': { cat: 'object', label: 'SYNONYM / ALIAS 无法解析', level: 'high' },
+      'db2.synonymView': { cat: 'object', label: 'SYNONYM / ALIAS → 同名视图（简单表自动可写）', level: 'low' },
+      'db2.mqt': { cat: 'object', label: 'MQT → 物化视图需重建', level: 'high' },
+      'db2.identity': { cat: 'syntax', label: 'IDENTITY 子句原样保留' },
+      'db2.fetchFirst': { cat: 'syntax', label: 'FETCH FIRST n ROWS ONLY → LIMIT n' },
+      'db2.sysdummy1': { cat: 'syntax', label: 'SYSIBM.SYSDUMMY1 → 去掉' },
+      'db2.tableOptions': { cat: 'syntax', label: '表级 ORGANIZE BY / 分区选项已移除', level: 'warn' },
+      'db2.indexInclude': { cat: 'syntax', label: '索引 INCLUDE 已移除', level: 'warn' },
+      'db2.sequenceBounds': { cat: 'syntax', label: '序列边界需复核', level: 'warn' },
+      'db2.triggerCommit': { cat: 'plsql', label: '触发器内 COMMIT / ROLLBACK 已移除', level: 'warn' },
+      'db2.statementTrigger': { cat: 'plsql', label: '语句级触发器无直接等价物', level: 'high' },
+      'db2.routine': { cat: 'plsql', label: 'SQL PL 例程 → PL/pgSQL', level: 'warn' },
+      'db2.merge': { cat: 'syntax', label: 'MERGE → INSERT ... ON CONFLICT', level: 'warn' },
+      'db2.triggerWhen': { cat: 'plsql', label: '触发器 WHEN 条件保留', level: 'low' },
+      'db2.targetMysqlUnsupported': { cat: 'risk', label: 'Db2 → MySQL 兼容目标需 AI 转换', level: 'high' },
       // Oracle 风险项
       bulk: { cat: 'risk', label: 'BULK COLLECT / FORALL', level: 'mid' },
       commit: { cat: 'risk', label: '事务内 COMMIT', level: 'mid' },
@@ -7264,7 +7365,9 @@ ${disable}`,
       'dual current_timestamp current_date current_time localtimestamp localtime now sysdate systimestamp '
       + 'sysdatetime getdate new old inserted deleted values select set only lateral unnest generate_series '
       + 'mysql information_schema performance_schema pg_catalog sys public json_table openjson '
-      + 'if exists view index trigger procedure function package type sequence synonym'
+      + 'if exists view index trigger procedure function package type sequence synonym '
+      // Db2 伪表与系统 schema（FROM SYSIBM.SYSDUMMY1 之类）
+      + 'sysdummy1 sysibm syscat sysstat sysfun sysproc sysibmadm nullid sqlj'
     ).split(/\s+/).filter(Boolean))
 
     /**
@@ -7302,7 +7405,6 @@ ${disable}`,
           + '\\s+ON\\s+(' + ident + ')', 'gi'),
         // CALL proc(...)
         new RegExp('\\bCALL\\s+(' + ident + ')', 'gi'),
-        new RegExp('\\bCREATE\\s+DOMAIN\\s+' + ident + '\\s+AS\\s+(' + ident + ')', 'gi'),
         new RegExp('\\bRETURNS\\s+SETOF\\s+(' + ident + ')', 'gi'),
         // 语句开头的 UPDATE t SET ...（避免把 ON UPDATE CURRENT_TIMESTAMP 当表名）
         new RegExp('(?:^|;)\\s*UPDATE\\s+(' + ident + ')', 'gi'),
@@ -7520,6 +7622,27 @@ ${disable}`,
       'mysql.foundRows': 'FOUND_ROWS() -> needs rewrite',
       'mysql.simpleFunction': 'Single-statement RETURN function kept as is',
       'mysql.routine': 'Routine -> plmysql / PL-pgSQL shell',
+      'db2.decfloat': 'DECFLOAT -> NUMERIC(34)',
+      'db2.forBitData': 'FOR BIT DATA -> BYTEA',
+      'db2.graphic': 'GRAPHIC / VARGRAPHIC -> CHAR / VARCHAR',
+      'db2.rowid': 'ROWID -> TEXT',
+      'db2.unknownType': 'Unknown Db2 type needs review',
+      'db2.generatedColumn': 'Generated column -> STORED generated column',
+      'db2.distinctType': 'DISTINCT TYPE -> CREATE DOMAIN',
+      'db2.structuredType': 'Structured type has no direct equivalent',
+      'db2.synonym': 'SYNONYM / ALIAS could not be parsed',
+      'db2.synonymView': 'SYNONYM / ALIAS -> same-name view (simple tables stay writable)',
+      'db2.mqt': 'MQT -> rebuild as materialized view',
+      'db2.identity': 'IDENTITY clause kept',
+      'db2.fetchFirst': 'FETCH FIRST n ROWS ONLY -> LIMIT n',
+      'db2.sysdummy1': 'SYSIBM.SYSDUMMY1 -> removed',
+      'db2.tableOptions': 'Table ORGANIZE BY / partitioning removed',
+      'db2.indexInclude': 'Index INCLUDE dropped',
+      'db2.sequenceBounds': 'Sequence bounds need review',
+      'db2.triggerCommit': 'COMMIT / ROLLBACK inside trigger removed',
+      'db2.statementTrigger': 'Statement-level trigger has no direct equivalent',
+      'db2.routine': 'SQL PL routine -> PL/pgSQL',
+      'db2.targetMysqlUnsupported': 'Db2 -> MySQL-compatible target needs AI conversion',
       'commit': 'COMMIT inside transaction',
       'connectBy': 'CONNECT BY hierarchical query',
       'forceViewDependencies': 'Create referenced objects before creating the view',
@@ -7573,7 +7696,7 @@ ${disable}`,
     function ruleInfo(id, lang) {
       const entry = RULE_CATALOG[id]
       if (entry === undefined) {
-        return { id, cat: id.startsWith('mysql.') ? 'syntax' : 'risk', label: id, level: 'mid' }
+        return { id, cat: id.startsWith('mysql.') || id.startsWith('db2.') ? 'syntax' : 'risk', label: id, level: 'mid' }
       }
       const label = lang === 'en' ? (RULE_LABELS_EN[id] ?? entry.label) : entry.label
       return { id, cat: entry.cat, label, level: entry.level ?? 'low' }
@@ -8419,6 +8542,781 @@ ${disable}`,
       return `${leading}${ensureTerminator(mysqlApplyRules(body, ctx))}`
     }
 
+    /* ===== Db2 → HGDB V9 本地规则 ============================================
+     * Db2 没有 SHOW CREATE，源 DDL 由 Host 的 ReadDb2Objects 从 SYSCAT 重建；
+     * 本地只做「机械等价」改写：标识符、类型、IDENTITY、索引/约束、序列、视图方言、
+     * 行级触发器与简单 SQL PL 例程；语义级改写（复杂过程、异常处理、类型化表）走 AI。
+     */
+    /* @db2-rules:start */
+
+    /** Db2 特征：IDENTITY、ORGANIZE BY、MODE DB2SQL、FETCH FIRST、NEXT VALUE FOR 等。 */
+    function looksLikeDb2(text) {
+      if (typeof text !== 'string' || text.trim() === '') return false
+      return /\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY\b/i.test(text)
+        || /\bORGANIZE\s+BY\s+(?:ROW|COLUMN)\b/i.test(text)
+        || /\bMODE\s+DB2SQL\b/i.test(text)
+        || /\bFETCH\s+FIRST\s+\d+\s+ROWS?\s+ONLY\b/i.test(text)
+        || /\b(?:NEXT|PREVIOUS)\s+VALUE\s+FOR\b/i.test(text)
+        || /\bSYSIBM\.SYSDUMMY1\b/i.test(text)
+        || /\bVARCHAR_FORMAT\s*\(/i.test(text)
+        || /\bDECFLOAT\b/i.test(text)
+        || /\b(?:CREATE|REPLACE)\s+(?:DISTINCT\s+)?TYPE\b[\s\S]*\bWITH\s+COMPARISONS\b/i.test(text)
+    }
+
+    /** Db2 类型 → HGDB/PG 类型；null 表示本地不认识。 */
+    function db2ColumnType(base, args, forBitData, ctx) {
+      const lower = String(base ?? '').toLowerCase().replace(/\s+/g, ' ').trim()
+      let size = args ?? ''
+      if (forBitData) {
+        ctx.warn('db2.forBitData')
+        return { type: 'bytea', numeric: false }
+      }
+      switch (lower) {
+        case 'smallint': return { type: 'smallint', numeric: true }
+        case 'integer':
+        case 'int': return { type: 'integer', numeric: true }
+        case 'bigint': return { type: 'bigint', numeric: true }
+        case 'decimal':
+        case 'numeric':
+        case 'dec': return { type: `numeric${size === '' ? '' : size}`, numeric: true }
+        case 'decfloat':
+          ctx.warn('db2.decfloat')
+          return { type: 'numeric(34)', numeric: true }
+        case 'real': return { type: 'real', numeric: true }
+        case 'double':
+        case 'double precision':
+        case 'float': return { type: 'double precision', numeric: true }
+        case 'character':
+        case 'char': return { type: `char${size === '' ? '(1)' : size}`, numeric: false }
+        case 'varchar':
+        case 'character varying': return { type: `varchar${size === '' ? '(255)' : size}`, numeric: false }
+        case 'graphic':
+          ctx.warn('db2.graphic')
+          return { type: `char${size === '' ? '(1)' : size}`, numeric: false }
+        case 'vargraphic':
+          ctx.warn('db2.graphic')
+          return { type: `varchar${size === '' ? '(255)' : size}`, numeric: false }
+        case 'long varchar': return { type: 'text', numeric: false }
+        case 'clob':
+        case 'dbclob': return { type: 'text', numeric: false }
+        case 'blob': return { type: 'bytea', numeric: false }
+        case 'binary':
+        case 'varbinary': return { type: 'bytea', numeric: false }
+        case 'date': return { type: 'date', numeric: false }
+        case 'time': return { type: 'time', numeric: false }
+        case 'timestamp': return { type: 'timestamp', numeric: false }
+        case 'xml': return { type: 'xml', numeric: false }
+        case 'boolean': return { type: 'boolean', numeric: false, bool: true }
+        case 'rowid':
+          ctx.warn('db2.rowid')
+          return { type: 'text', numeric: false }
+        default: return null
+      }
+    }
+
+    /** Db2 时间/日期常量与序列取值 → PG 等价写法。 */
+    function db2RewriteTime(text) {
+      return text
+        .replace(/\bCURRENT\s+TIMESTAMP\b/gi, 'CURRENT_TIMESTAMP')
+        .replace(/\bCURRENT\s+DATE\b/gi, 'CURRENT_DATE')
+        .replace(/\bCURRENT\s+TIME\b/gi, 'LOCALTIME')
+        .replace(/\bCURRENT\s+USER\b/gi, 'CURRENT_USER')
+        .replace(/\bNEXT\s+VALUE\s+FOR\s+((?:"(?:[^"]|"")*"|[A-Za-z_][\w$#]*)(?:\s*\.\s*(?:"(?:[^"]|"")*"|[A-Za-z_][\w$#]*))?)/gi,
+          (whole, name) => `nextval('${name.replace(/\s+/g, '').replace(/"/g, '')}')`)
+        .replace(/\bPREVIOUS\s+VALUE\s+FOR\s+((?:"(?:[^"]|"")*"|[A-Za-z_][\w$#]*)(?:\s*\.\s*(?:"(?:[^"]|"")*"|[A-Za-z_][\w$#]*))?)/gi,
+          (whole, name) => `currval('${name.replace(/\s+/g, '').replace(/"/g, '')}')`)
+    }
+
+    /** Db2 日期算术：CURRENT DATE + 7 DAYS / 列 + 1 MONTH。 */
+    function db2RewriteDateArithmetic(text) {
+      const unit = '(DAY|DAYS|MONTH|MONTHS|YEAR|YEARS|HOUR|HOURS|MINUTE|MINUTES|SECOND|SECONDS)'
+      return text
+        .replace(new RegExp(`\\b(CURRENT_DATE|CURRENT_TIMESTAMP|LOCALTIME)\\s*([+-])\\s*(\\d+)\\s*${unit}\\b`, 'gi'),
+          (match, base, op, amount, name) => `${base} ${op} INTERVAL '${amount} ${String(name).toLowerCase()}'`)
+        .replace(new RegExp(`\\b([A-Za-z_][\\w$#]*(?:\\.[A-Za-z_][\\w$#]*)?)\\s*([+-])\\s*(\\d+)\\s*${unit}\\b`, 'gi'),
+          (match, expr, op, amount, name) => `${expr} ${op} INTERVAL '${amount} ${String(name).toLowerCase()}'`)
+    }
+
+    /** Db2 查询方言 → PG：只改实测有明确等价物的部分，其余留给风险提示。 */
+    function db2RewriteQuery(text) {
+      let out = db2RewriteTime(text)
+      out = db2RewriteDateArithmetic(out)
+      out = out.replace(/\bFETCH\s+FIRST\s+(\d+)\s+ROWS?\s+ONLY\b/gi, 'LIMIT $1')
+      out = out.replace(/\bOFFSET\s+(\d+)\s+ROWS?\s+FETCH\s+NEXT\s+(\d+)\s+ROWS?\s+ONLY\b/gi, 'OFFSET $1 LIMIT $2')
+      out = out.replace(/\s+FROM\s+SYSIBM\.SYSDUMMY1\b/gi, '')
+      out = out.replace(/\bVARCHAR_FORMAT\s*\(/gi, 'to_char(')
+      out = out.replace(/\bLOCATE\s*\(\s*([^,()]+?)\s*,\s*([^()]+?)\s*\)/gi, 'POSITION($1 IN $2)')
+      out = out.replace(/\bPOSSTR\s*\(\s*([^,()]+?)\s*,\s*([^()]+?)\s*\)/gi, 'POSITION($2 IN $1)')
+      out = out.replace(/\bDAYS\s*\(\s*([^()]+?)\s*\)/gi, '((CAST($1 AS date) - DATE \'0001-01-01\') + 1)')
+      out = out.replace(/\bCHAR\s*\(\s*([^,()]+?)\s*,\s*ISO\s*\)/gi, "TO_CHAR($1, 'YYYY-MM-DD')")
+      out = out.replace(/\bDECIMAL\s*\(\s*([^,()]+?)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/gi, 'CAST($1 AS numeric($2,$3))')
+      out = out.replace(/\bWITH\s+UR\b|\bWITH\s+CS\b|\bWITH\s+RS\b/gi, '')
+      // 表函数调用：FROM TABLE (schema.fn(args)) AS t → FROM schema.fn(args) AS t
+      out = out.replace(/\bFROM\s+TABLE\s*\(\s*((?:"[^"]+"|[\w$#]+)(?:\s*\.\s*(?:"[^"]+"|[\w$#]+))?\s*\([^()]*\))\s*\)\s+(?:AS\s+)?([A-Za-z_][\w$]*)/gi,
+        'FROM $1 AS $2')
+      return out
+    }
+
+    /** Db2 MERGE（USING VALUES 的 upsert 形态）→ PG 14 的 INSERT ... ON CONFLICT。 */
+    function db2RewriteMerge(text, ctx) {
+      const start = /\bMERGE\s+INTO\s+/i.exec(text)
+      if (start === null) return text
+      const head = /^MERGE\s+INTO\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s+(?:AS\s+)?([A-Za-z_][\w$]*)\s+USING\s*\(\s*VALUES\s*\(/i
+        .exec(text.slice(start.index))
+      if (head === null) return text
+      const headLength = head[0].length
+      const valuesOpen = start.index + headLength - 1
+      const valuesClose = mysqlFindParen(text, valuesOpen)
+      if (valuesClose < 0) return text
+      const values = text.slice(valuesOpen + 1, valuesClose)
+      const afterValues = text.slice(valuesClose + 1)
+      const source = /^\s*\)\s*(?:AS\s+)?([A-Za-z_][\w$]*)\s*\(([^)]*)\)\s*ON\s+([A-Za-z_][\w$]*)\.([\w$#"]+)\s*=\s*([A-Za-z_][\w$]*)\.([\w$#"]+)/i
+        .exec(afterValues)
+      if (source === null) return text
+      const sourceAlias = source[1]
+      const sourceColumns = source[2].split(',').map(item => item.trim())
+      const key = source[4]
+      const insertHead = /WHEN\s+NOT\s+MATCHED\s+THEN\s+INSERT\s*\(/i.exec(afterValues)
+      const matchedHead = /WHEN\s+MATCHED\s+THEN\s+UPDATE\s+SET\s+/i.exec(afterValues)
+      if (insertHead === null || matchedHead === null) return text
+      const insertColumnsOpen = insertHead.index + insertHead[0].length - 1
+      const insertColumnsClose = mysqlFindParen(afterValues, insertColumnsOpen)
+      if (insertColumnsClose < 0) return text
+      const insertColumns = afterValues.slice(insertColumnsOpen + 1, insertColumnsClose).split(',').map(item => item.trim())
+      const valuesHead = /^\s*VALUES\s*\(/i.exec(afterValues.slice(insertColumnsClose + 1))
+      if (valuesHead === null) return text
+      const insertValuesOpen = insertColumnsClose + 1 + valuesHead[0].length - 1
+      const insertValuesClose = mysqlFindParen(afterValues, insertValuesOpen)
+      if (insertValuesClose < 0) return text
+      const insertValues = afterValues.slice(insertValuesOpen + 1, insertValuesClose)
+      const assignmentsText = afterValues.slice(matchedHead.index + matchedHead[0].length, insertHead.index)
+
+      const valueItems = mysqlSplitTopLevel(values).map(item => item.trim())
+      if (valueItems.length !== sourceColumns.length) {
+        ctx.warn('db2.merge')
+        ctx.warn('needsAgent')
+        return text
+      }
+      const byName = new Map(sourceColumns.map((name, index) => [name.toLowerCase(), valueItems[index]]))
+      const insertLiterals = insertColumns.map((name) => byName.get(name.toLowerCase()) ?? 'NULL')
+      const updates = mysqlSplitTopLevel(assignmentsText.replace(/,\s*$/, '')).map((assignment) => {
+        const parsed = /^\s*([\w$#"]+)\s*=\s*([\s\S]+?)\s*$/.exec(assignment)
+        if (parsed === null) return null
+        const rhs = parsed[2].replace(new RegExp(`\\b${sourceAlias}\\.([\\w$#"]+)`, 'gi'), 'EXCLUDED.$1')
+        return `${parsed[1]} = ${rhs}`
+      })
+      if (updates.includes(null)) {
+        ctx.warn('db2.merge')
+        ctx.warn('needsAgent')
+        return text
+      }
+      const statementEnd = afterValues.indexOf(';', insertValuesClose)
+      const end = statementEnd < 0 ? text.length : valuesClose + 1 + statementEnd + 1
+      ctx.count('db2.merge')
+      const replacement = `INSERT INTO ${head[1].replace(/\s+/g, '')} (${insertColumns.join(', ')})`
+        + ` VALUES (${insertLiterals.join(', ')}) ON CONFLICT (${key}) DO UPDATE SET ${updates.join(', ')};`
+      return text.slice(0, start.index) + replacement + text.slice(end)
+    }
+
+    /**
+     * Db2 SQL PL 语句块 → PL/pgSQL 语句块：保留块结构，只改关键字与表达式。
+     * IF/ELSEIF/WHILE/FOR/LOOP/ITERATE/LEAVE、SET 赋值、SIGNAL、IDENTITY_VAL_LOCAL、
+     * SQLCODE 判断、CURSOR 语句与 MERGE 都在这里机械等价改写。
+     */
+    function db2RewriteSqlPlBody(body, ctx) {
+      let out = body
+        .replace(/\bVALUES\s+([^;]+?)\s+INTO\s+((?:"[^"]+"|[\w$#]+))\s*;/gi,
+          (match, expr, name) => `${name} := ${expr.trim()};`)
+      // MERGE 要先于查询改写（否则 USING (VALUES ...) 里的 VALUES 会被当成独立语句）
+      out = db2RewriteMerge(out, ctx)
+      out = db2RewriteQuery(out)
+      out = out.replace(/\bIDENTITY_VAL_LOCAL\s*\(\s*\)/gi, 'lastval()')
+      out = out.replace(/\bSQLCODE\s*=\s*0\b/gi, 'FOUND').replace(/\bSQLCODE\s*<>\s*0\b/gi, 'NOT FOUND')
+      out = out.replace(/\bELSEIF\b/gi, 'ELSIF')
+      out = out.replace(/\bEND\s+WHILE\b/gi, 'END LOOP').replace(/\bEND\s+FOR\b/gi, 'END LOOP')
+      out = out.replace(/\bWHILE\s+([\s\S]*?)\s+DO\b/gi, 'WHILE $1 LOOP')
+      out = out.replace(/\bFOR\s+([A-Za-z_][\w$]*)\s+AS\s+([\s\S]*?)\s+DO\b/gi, 'FOR $1 IN $2 LOOP')
+      out = out.replace(/^\s*([A-Za-z_][\w$]*)\s*:\s*(LOOP|WHILE|FOR|BEGIN)\b/gim, '<<$1>> $2')
+      out = out.replace(/\bITERATE\b/gi, 'CONTINUE').replace(/\bLEAVE\b/gi, 'EXIT')
+      out = out.replace(/\bEXECUTE\s+IMMEDIATE\s+/gi, 'EXECUTE ')
+      out = out.replace(/\bSIGNAL\s+SQLSTATE\s+'[0-9A-Za-z]{5}'\s+SET\s+MESSAGE_TEXT\s*=\s*('(?:[^']|'')*')\s*;?/gi,
+        'RAISE EXCEPTION $1;')
+      // SET 赋值 → :=；只处理语句开头的 SET（UPDATE ... SET / ON CONFLICT DO UPDATE SET 保留）
+      out = out.replace(/(^|;|\bTHEN\b|\bELSE\b|\bELSIF\b|\bBEGIN\b|\bLOOP\b|\bDO\b)\s*SET\s+((?:"[^"]+"|[\w$#]+)(?:\s*\.\s*(?:"[^"]+"|[\w$#]+))?)\s*=\s*/gi,
+        (match, prefix, name) => `${prefix} ${name} := `)
+      return out
+    }
+
+    /**
+     * 抽出 Db2 块开头的 DECLARE（变量与游标）：PG 的 PL/pgSQL 要求它们位于 BEGIN 之前。
+     * 返回 { declarations, body }，body 里已去掉这些声明。
+     */
+    function db2ExtractDeclarations(body, ctx) {
+      const declarations = []
+      let out = body
+      out = out.replace(/^\s*DECLARE\s+([A-Za-z_][\w$]*)\s+CURSOR\s+(?:WITH\s+\w+\s+)?FOR\s+([\s\S]*?);/gim,
+        (whole, name, query) => {
+          declarations.push(`${name} CURSOR FOR ${db2RewriteQuery(query.trim()).replace(/\s+/g, ' ')};`)
+          return ''
+        })
+      out = out.replace(/^\s*DECLARE\s+((?:"[^"]+"|[\w$#]+))\s+([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\([^)]*\))?\s*(?:DEFAULT\s+([^;]+))?\s*;/gim,
+        (whole, name, type, size, initial) => {
+          const converted = db2ColumnType(type, size ?? '', false, ctx)
+          if (converted === null) return whole
+          const value = initial === undefined ? '' : ` := ${db2RewriteQuery(initial.trim())}`
+          declarations.push(`${name} ${converted.type}${value};`)
+          return ''
+        })
+      return { declarations, body: out }
+    }
+
+    /** FOR r IN SELECT ... 的循环变量在 PL/pgSQL 里必须是 record（或行类型）。 */
+    function db2EnsureLoopVariables(declarations, body) {
+      for (const match of body.matchAll(/\bFOR\s+([A-Za-z_][\w$]*)\s+IN\b/gi)) {
+        const name = match[1]
+        if (declarations.some(item => new RegExp(`^\\s*${name}\\s`, 'i').test(item))) continue
+        declarations.push(`${name} record;`)
+      }
+    }
+
+    /** Db2 源 schema 前缀换成目标 schema（为空则去掉前缀，交给 search_path）。 */
+    function db2RewriteSchema(text, sourceSchema, targetSchema) {
+      if (typeof sourceSchema !== 'string' || sourceSchema === '') return text
+      const from = sourceSchema.toLowerCase()
+      const to = typeof targetSchema === 'string' ? targetSchema.trim().toLowerCase() : ''
+      if (to !== '' && !/^[a-z_][a-z0-9_$]*$/.test(to)) return text
+      const pattern = new RegExp(`(?:"${from}"|\\b${from}\\b)\\s*\\.\\s*`, 'gi')
+      const rewritten = splitSql(text).map(part => part.kind === 'code'
+        ? part.text.replace(pattern, to === '' ? '' : `${to}.`)
+        : part.text).join('')
+      // nextval('DB2ADMIN.SEQ') 里的名字在字符串里，单独改写
+      return rewritten.replace(/\b(nextval|currval)\s*\(\s*'([^']+)'\s*\)/gi, (whole, fn, name) => {
+        const parts = name.split('.')
+        const bare = parts[parts.length - 1].toLowerCase()
+        if (parts.length > 1 && parts[0].toLowerCase() === from) {
+          return `${fn}(${to === '' ? `'${bare}'` : `'${to}.${bare}'`})`
+        }
+        return `${fn}('${bare}')`
+      })
+    }
+
+    /** 从 CREATE 头里取 schema 与对象名（保持原始大小写，归一化交给调用方）。 */
+    function db2HeaderName(statement, keyword) {
+      const match = new RegExp('^CREATE\\s+(?:OR\\s+REPLACE\\s+)?' + keyword
+        + '\\s+("(?:[^"]|"")*"(?:\\s*\\.\\s*"(?:[^"]|"")*")?|[\\w$#]+(?:\\s*\\.\\s*[\\w$#]+)?)', 'i').exec(statement)
+      if (match === null) return null
+      const raw = match[1].replace(/\s+/g, '')
+      const parts = raw.match(/"(?:[^"]|"")*"|[^.]+/g) ?? [raw]
+      const clean = value => value.startsWith('"') ? value.slice(1, -1).replace(/""/g, '"') : value
+      const schema = parts.length > 1 ? clean(parts[0]) : ''
+      const name = clean(parts[parts.length - 1])
+      return { schema, name, raw }
+    }
+
+    /** 列定义：Db2 类型 + 默认值 + IDENTITY + FOR BIT DATA → PG 列定义。 */
+    function db2ConvertColumn(definition, tableName, ctx, notes) {
+      const match = /^("(?:[^"]|"")*"|[\w$#]+)\s+([\s\S]+)$/.exec(definition.trim())
+      if (match === null) return null
+      const name = match[1]
+      let rest = match[2]
+      const typeMatch = /^(LONG\s+VARCHAR|DOUBLE\s+PRECISION|CHARACTER\s+VARYING|VARGRAPHIC|GRAPHIC|DECFLOAT|SMALLINT|INTEGER|BIGINT|DECIMAL|NUMERIC|VARCHAR|CHARACTER|CHAR|CLOB|DBCLOB|BLOB|BINARY|VARBINARY|TIMESTAMP|BOOLEAN|DOUBLE|FLOAT|REAL|DATE|TIME|XML|ROWID)\s*(\([^)]*\))?/i.exec(rest)
+      if (typeMatch === null) {
+        ctx.warn('db2.unknownType')
+        return null
+      }
+      const forBitData = /\bFOR\s+BIT\s+DATA\b/i.test(rest)
+      let converted = db2ColumnType(typeMatch[1], typeMatch[2] ?? '', forBitData, ctx)
+      if (converted === null) {
+        ctx.warn('db2.unknownType')
+        notes.push(`${tableName}.${name}：${typeMatch[1]} 没有本地映射，需人工确认`)
+        return null
+      }
+      let tail = rest.slice(typeMatch[0].length)
+      tail = tail.replace(/\bFOR\s+BIT\s+DATA\b/gi, ' ')
+      const identity = /\bGENERATED\s+(ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY\b(\s*\([^)]*\))?/i.exec(tail)
+      if (identity !== null) {
+        const mode = /ALWAYS/i.test(identity[1]) ? 'GENERATED ALWAYS' : 'GENERATED BY DEFAULT'
+        const options = (identity[2] ?? '').replace(/\bNO\s+MINVALUE\b/gi, 'NO MINVALUE')
+        tail = tail.slice(0, identity.index) + tail.slice(identity.index + identity[0].length)
+        tail = tail.replace(/\bNOT\s+NULL\b/gi, ' ').replace(/\bDEFAULT\s+\S+/gi, ' ')
+        tail += ` ${mode} AS IDENTITY${options === '' ? '' : options}`
+      } else {
+        const genHead = /\bGENERATED\s+ALWAYS\s+AS\s*\(/i.exec(tail)
+        if (genHead !== null) {
+          ctx.warn('db2.generatedColumn')
+          const genOpen = genHead.index + genHead[0].length - 1
+          const genClose = mysqlFindParen(tail, genOpen)
+          if (genClose > genOpen) {
+            const expression = tail.slice(genOpen, genClose + 1)
+            tail = tail.slice(0, genHead.index) + `GENERATED ALWAYS AS ${expression} STORED` + tail.slice(genClose + 1)
+          }
+          notes.push(`${tableName}.${name}：Db2 生成列改为 PG 存储生成列`)
+        }
+      }
+      tail = tail.replace(/\bIMPLICITLY\s+HIDDEN\b/gi, ' ')
+      tail = tail.replace(/\bINLINE\s+LENGTH\s+\d+/gi, ' ')
+      tail = tail.replace(/\bCOMPRESS\s+(?:YES|NO|SYSTEM\s+DEFAULT)\b/gi, ' ')
+      tail = tail.replace(/\bFIELDPROC\b[\s\S]*$/i, ' ')
+      tail = tail.replace(/\bCOLUMN\b/gi, ' ')
+      tail = tail.replace(/\bNOT\s+ENFORCED\b/gi, ' ')
+      tail = tail.replace(/\bLOR\s*\([^)]*\)/gi, ' ')
+      tail = tail.replace(/\bDEFAULT\s+CURRENT\s+TIMESTAMP\b/gi, 'DEFAULT CURRENT_TIMESTAMP')
+      tail = tail.replace(/\bDEFAULT\s+CURRENT\s+DATE\b/gi, 'DEFAULT CURRENT_DATE')
+      tail = tail.replace(/\bDEFAULT\s+CURRENT\s+TIME\b/gi, 'DEFAULT LOCALTIME')
+      if (converted.bool) {
+        tail = tail.replace(/\bDEFAULT\s+(?:'([01])'|([01]))(?=\s|$)/gi,
+          (_, quoted, numeric) => (quoted ?? numeric) === '1' ? 'DEFAULT true' : 'DEFAULT false')
+      } else if (converted.numeric) {
+        tail = tail.replace(/\bDEFAULT\s+'(-?\d+(?:\.\d+)?)'/g, 'DEFAULT $1')
+      }
+      tail = tail.replace(/\s+/g, ' ').trim()
+      let text = `${name} ${converted.type}`
+      if (tail !== '') text += ` ${tail}`
+      return { text, name }
+    }
+
+    /** Db2 约束定义：保留 PK/UNIQUE/FK/CHECK，去掉 Db2 专有选项。 */
+    function db2ConvertConstraint(item, ctx) {
+      let text = item.replace(/\bNOT\s+ENFORCED\b/gi, ' ')
+      text = text.replace(/\bENFORCED\b/gi, ' ')
+      text = text.replace(/\b(?:ON\s+DELETE|ON\s+UPDATE)\s+(?:SET\s+NULL|CASCADE|RESTRICT|NO\s+ACTION)\b/gi, value => value.toUpperCase())
+      text = text.replace(/\s+/g, ' ').trim()
+      if (!/^CONSTRAINT\s+["\w$#]/i.test(text)) text = text.replace(/^(PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK)\b/i, '$1')
+      return text
+    }
+
+    /** 一个 Db2 CREATE TABLE → PG CREATE TABLE。 */
+    function db2ConvertTable(statement, options, ctx, notes) {
+      const head = /^CREATE\s+TABLE\s+/i.exec(statement)
+      if (head === null) return null
+      const nameMatch = /^CREATE\s+TABLE\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)/i.exec(statement)
+      if (nameMatch === null) return null
+      const tableRaw = nameMatch[1].replace(/\s+/g, '')
+      const open = statement.indexOf('(', head[0].length)
+      if (open < 0) return null
+      const close = mysqlFindParen(statement, open)
+      if (close < 0) return null
+      const tail = statement.slice(close + 1)
+      if (/\bORGANIZE\s+BY\s+COLUMN\b|\bPARTITION\s+BY\b|\bDISTRIBUTE\s+BY\b/i.test(tail)) {
+        ctx.warn('db2.tableOptions')
+        notes.push('表级 ORGANIZE BY COLUMN / PARTITION BY / DISTRIBUTE BY 需要人工重建')
+      }
+      const items = mysqlSplitTopLevel(statement.slice(open + 1, close))
+      const columns = []
+      const constraints = []
+      for (const rawItem of items) {
+        const item = rawItem.trim()
+        if (item === '') continue
+        if (/^(?:CONSTRAINT\s+("(?:[^"]|"")*"|[\w$#]+)\s+)?(?:PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK)\b/i.test(item)) {
+          constraints.push(db2ConvertConstraint(item, ctx))
+          continue
+        }
+        const column = db2ConvertColumn(item, tableRaw, ctx, notes)
+        if (column === null) continue
+        columns.push(column.text)
+      }
+      const body = [...columns, ...constraints].join(',\n  ')
+      return `CREATE TABLE ${tableRaw} (\n  ${body}\n);`
+    }
+
+    /** Db2 CREATE INDEX → PG CREATE INDEX；INCLUDE / ALLOW REVERSE SCANS 丢弃。 */
+    function db2ConvertIndex(statement, ctx) {
+      const match = /^CREATE\s+(UNIQUE\s+)?INDEX\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s+ON\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s*\(([\s\S]+)\)\s*([\s\S]*)$/i.exec(statement)
+      if (match === null) return null
+      if (/\bINCLUDE\s*\(/i.test(match[5])) {
+        ctx.warn('db2.indexInclude')
+        ctx.warn('needsAgent')
+      }
+      const columns = match[4].replace(/\s+/g, ' ').trim()
+      // PG 的索引名不能带 schema 前缀（索引自动落在表所在 schema）
+      const indexName = match[2].replace(/\s+/g, '').split('.').at(-1)
+      return `CREATE ${match[1] === undefined ? '' : 'UNIQUE '}INDEX ${indexName} ON ${match[3].replace(/\s+/g, '')} (${columns});`
+    }
+
+    /** Db2 CREATE SEQUENCE → PG CREATE SEQUENCE。 */
+    function db2ConvertSequence(statement, ctx) {
+      let text = statement.replace(/\bORDER\b/gi, ' ').replace(/\bNO\s+CACHE\b/gi, 'CACHE 1').replace(/\s+/g, ' ').trim()
+      text = text.replace(/\bAS\s+(?:DECIMAL|NUMERIC|DECFLOAT)\b/gi, 'AS bigint')
+      if (/\bNO\s+MINVALUE\b|\bNO\s+MAXVALUE\b/i.test(text)) ctx.warn('db2.sequenceBounds')
+      return ensureTerminator(text)
+    }
+
+    /** Db2 视图 / MQT：去掉专有选项、改写方言；MQT 落成物化视图。 */
+    function db2ConvertView(statement, ctx) {
+      let text = statement
+      const mqt = /^\s*CREATE\s+(?:MATERIALIZED\s+QUERY\s+TABLE|TABLE)\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s+AS\s*([\s\S]+?)\s*(?:DATA\s+INITIALLY\s+DEFERRED)?\s*(?:REFRESH\s+DEFERRED)?\s*;?\s*$/i.exec(text)
+      if (mqt !== null && /\b(?:DATA\s+INITIALLY\s+DEFERRED|REFRESH\s+DEFERRED)\b/i.test(text)) {
+        ctx.warn('db2.mqt')
+        let query = mqt[2].trim().replace(/;\s*$/, '')
+          .replace(/\s+DATA\s+INITIALLY\s+DEFERRED\b/i, '')
+          .replace(/\s+REFRESH\s+DEFERRED\b/i, '')
+          .trim()
+        if (query.startsWith('(') && mysqlFindParen(query, 0) === query.length - 1) {
+          query = query.slice(1, -1).trim()
+        }
+        return ensureTerminator(`CREATE MATERIALIZED VIEW ${mqt[1].replace(/\s+/g, '')} AS\n${db2RewriteQuery(query)}`)
+      }
+      if (/^\s*CREATE\s+(?:MATERIALIZED\s+QUERY\s+TABLE|MATERIALIZED\s+VIEW)\b/i.test(text)) {
+        ctx.warn('db2.mqt')
+        ctx.warn('needsAgent')
+        return null
+      }
+      text = text.replace(/\s+FOR\s+READ\s+ONLY\b/gi, '')
+      text = text.replace(/\bWITH\s+UR\b|\bWITH\s+CS\b|\bWITH\s+RS\b/gi, '')
+      text = db2RewriteQuery(text)
+      return ensureTerminator(text)
+    }
+
+    /** Db2 行级触发器 → 触发函数 + CREATE TRIGGER（PG 原生）。 */
+    function db2ConvertTrigger(statement, ctx, options) {
+      const header = /^CREATE\s+TRIGGER\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s*/i.exec(statement)
+      if (header === null) return null
+      const triggerRaw = header[1].replace(/\s+/g, '')
+      let rest = statement.slice(header[0].length)
+      const timingMatch = /^(BEFORE|AFTER|INSTEAD\s+OF)\s+/i.exec(rest)
+      if (timingMatch === null) return null
+      const timing = timingMatch[1].toUpperCase()
+      rest = rest.slice(timingMatch[0].length)
+      const eventMatch = /^((?:INSERT|UPDATE(?:\s+OF\s+[\w$#," ]+)?|DELETE)(?:\s+OR\s+(?:INSERT|UPDATE(?:\s+OF\s+[\w$#," ]+)?|DELETE))*)\s+ON\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)/i.exec(rest)
+      if (eventMatch === null) return null
+      const events = eventMatch[1].replace(/\s+/g, ' ').trim()
+      const tableRaw = eventMatch[2].replace(/\s+/g, '')
+      rest = rest.slice(eventMatch[0].length)
+      // WHEN (condition) 位于 MODE DB2SQL 之后；PG 的 CREATE TRIGGER 也支持 WHEN
+      let when = ''
+      const whenIndex = rest.search(/\bWHEN\b/i)
+      if (whenIndex >= 0) {
+        const open = rest.indexOf('(', whenIndex)
+        const close = open < 0 ? -1 : mysqlFindParen(rest, open)
+        if (close > open) {
+          when = rest.slice(open + 1, close)
+            .replace(/\b(NEW_ROW|N)\s*\.\s*/g, 'NEW.')
+            .replace(/\b(OLD_ROW|O)\s*\.\s*/g, 'OLD.')
+          when = db2RewriteQuery(when).trim()
+          rest = rest.slice(0, whenIndex) + rest.slice(close + 1)
+        }
+      }
+      const granularity = /\bFOR\s+EACH\s+ROW\b/i.test(rest)
+      if (!granularity) {
+        ctx.warn('db2.statementTrigger')
+        ctx.warn('needsAgent')
+        return null
+      }
+      const bodyMatch = /\bBEGIN\s+(?:ATOMIC|NOT\s+ATOMIC)?\s*([\s\S]*?)\bEND\s*;?\s*$/i.exec(rest)
+      if (bodyMatch === null) return null
+      let body = bodyMatch[1]
+        .replace(/\b(NEW_ROW|N|NEW)\s*\.\s*/g, 'NEW.')
+        .replace(/\b(OLD_ROW|O|OLD)\s*\.\s*/g, 'OLD.')
+      const extracted = db2ExtractDeclarations(body, ctx)
+      body = db2RewriteSqlPlBody(extracted.body, ctx)
+      db2EnsureLoopVariables(extracted.declarations, body)
+      // 触发器里的 COMMIT/ROLLBACK 在 PG 中不允许，去掉并提示
+      if (/\b(?:COMMIT|ROLLBACK)\b/i.test(body)) {
+        ctx.warn('db2.triggerCommit')
+        body = body.replace(/\b(?:COMMIT|ROLLBACK)\s*;/gi, '')
+      }
+      const simpleName = triggerRaw.split('.').at(-1).replace(/"/g, '')
+      const tableName = tableRaw.split('.').at(-1).replace(/"/g, '')
+      const functionNameRaw = `${tableRaw.split('.').at(-1).replace(/"/g, '')}_${simpleName}_fn`
+      const schemaPart = triggerRaw.includes('.') ? triggerRaw.slice(0, triggerRaw.lastIndexOf('.')) + '.' : ''
+      const functionName = schemaPart + functionNameRaw
+      // PG 的触发器名不能带 schema 前缀（触发器属于表所在 schema）
+      const triggerName = simpleName
+      const returnsNew = !/^\s*DELETE\b/i.test(events)
+      const indentedBody = body.split('\n').map(line => line.trim()).filter(Boolean).map(line => `  ${line.trim()}`).join('\n')
+      const declareBlock = extracted.declarations.length === 0
+        ? []
+        : [`DECLARE`, ...extracted.declarations.map(item => `  ${item}`)]
+      return [
+        `CREATE OR REPLACE FUNCTION ${functionName}() RETURNS trigger LANGUAGE plpgsql AS $db2$`,
+        ...declareBlock,
+        'BEGIN',
+        indentedBody,
+        `  ${returnsNew ? 'RETURN NEW' : 'RETURN OLD'};`,
+        'END;',
+        '$db2$;',
+        `DROP TRIGGER IF EXISTS ${triggerName} ON ${tableRaw};`,
+        `CREATE TRIGGER ${triggerName} ${timing} ${events} ON ${tableRaw} FOR EACH ROW${when === '' ? '' : ` WHEN (${when})`} EXECUTE FUNCTION ${functionName}();`,
+      ].join('\n')
+    }
+
+    /**
+     * Db2 SQL PL 例程 → PL/pgSQL 外壳。只覆盖简单形态：DECLARE 变量、SET 赋值、
+     * SELECT INTO、IF/ELSE、RETURN、调用其它过程；复杂控制流留给 AI 并标 needsAgent。
+     */
+    function db2ConvertRoutine(statement, ctx) {
+      const header = /^CREATE\s+(OR\s+REPLACE\s+)?(PROCEDURE|FUNCTION)\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s*/i.exec(statement)
+      if (header === null) return null
+      const kind = header[2].toUpperCase()
+      const nameRaw = header[3].replace(/\s+/g, '')
+      let rest = statement.slice(header[0].length)
+      if (!rest.trimStart().startsWith('(')) {
+        ctx.warn('db2.routine')
+        ctx.warn('needsAgent')
+        return null
+      }
+      const open = rest.indexOf('(')
+      const close = mysqlFindParen(rest, open)
+      if (close < 0) return null
+      const rawParams = rest.slice(open + 1, close)
+      const params = mysqlSplitTopLevel(rawParams).map(item => {
+        let text = item.trim()
+        if (text === '') return ''
+        const modeMatch = /^(INOUT|IN|OUT)\s+/i.exec(text)
+        const mode = modeMatch === null ? '' : `${modeMatch[1].toUpperCase()} `
+        if (modeMatch !== null) text = text.slice(modeMatch[0].length)
+        const paramMatch = /^("(?:[^"]|"")*"|[\w$#]+)\s+([\s\S]+)$/.exec(text)
+        if (paramMatch === null) return ''
+        const rawType = /^([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\([^)]*\))?/.exec(paramMatch[2])
+        const converted = rawType === null ? null : db2ColumnType(rawType[1], rawType[2] ?? '', false, ctx)
+        return `${mode}${paramMatch[1]} ${converted === null ? 'text' : converted.type}`.trim()
+      }).filter(Boolean).join(', ')
+      rest = rest.slice(close + 1)
+      let returns = ''
+      const returnsTableHead = /\bRETURNS\s+TABLE\s*\(/i.exec(rest)
+      const returnsTable = returnsTableHead === null ? null : (() => {
+        const tableOpen = returnsTableHead.index + returnsTableHead[0].length - 1
+        const tableClose = mysqlFindParen(rest, tableOpen)
+        if (tableClose <= tableOpen) return null
+        return { columns: rest.slice(tableOpen + 1, tableClose), end: tableClose + 1 }
+      })()
+      if (returnsTable !== null) {
+        const columns = mysqlSplitTopLevel(returnsTable.columns).map(item => {
+          const text = item.trim()
+          if (text === '') return ''
+          const parsed = /^("(?:[^"]|"")*"|[\w$#]+)\s+([\s\S]+)$/.exec(text)
+          if (parsed === null) return ''
+          const rawType = /^([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\([^)]*\))?/.exec(parsed[2])
+          const converted = rawType === null ? null : db2ColumnType(rawType[1], rawType[2] ?? '', false, ctx)
+          return `${parsed[1]} ${converted === null ? 'text' : converted.type}`
+        }).filter(Boolean).join(', ')
+        returns = ` RETURNS TABLE (${columns})`
+        rest = rest.slice(returnsTable.end)
+      } else {
+        const returnsMatch = /\bRETURNS\s+([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\([^)]*\))?/i.exec(rest)
+        if (returnsMatch !== null) {
+          const converted = db2ColumnType(returnsMatch[1], returnsMatch[2] ?? '', false, ctx)
+          returns = ` RETURNS ${converted === null ? 'text' : converted.type}`
+          rest = rest.slice(returnsMatch.index + returnsMatch[0].length)
+        }
+      }
+      let body
+      const bodyMatch = /\bBEGIN\s+(?:ATOMIC|NOT\s+ATOMIC)?\s*([\s\S]*?)\bEND\s*;?\s*$/i.exec(rest)
+      if (bodyMatch !== null) {
+        body = bodyMatch[1]
+      } else {
+        // 表函数常见形态：LANGUAGE SQL ... RETURN SELECT ...
+        const returnQuery = /\bRETURN\s+(SELECT[\s\S]*?)\s*;?\s*$/i.exec(rest)
+        if (returnQuery === null) {
+          ctx.warn('db2.routine')
+          ctx.warn('needsAgent')
+          return null
+        }
+        body = `RETURN QUERY ${returnQuery[1].trim()};`
+      }
+      if (/\b(?:HANDLER|RESIGNAL|GOTO|UNDO\s+HANDLER|GET\s+DIAGNOSTICS)\b/i.test(body)) {
+        ctx.warn('db2.routine')
+        ctx.warn('needsAgent')
+        return null
+      }
+      const extracted = db2ExtractDeclarations(body, ctx)
+      body = db2RewriteSqlPlBody(extracted.body, ctx)
+      db2EnsureLoopVariables(extracted.declarations, body)
+      const bodyLines = body.split('\n').map(line => line.trim()).filter(Boolean).map(line => `  ${line}`)
+      const block = [
+        ...(extracted.declarations.length === 0 ? [] : ['DECLARE', ...extracted.declarations.map(item => `  ${item}`)]),
+        'BEGIN',
+        ...bodyLines,
+        'END;',
+      ].join('\n')
+      return [
+        `CREATE OR REPLACE ${kind} ${nameRaw}(${params})${returns} LANGUAGE plpgsql AS $db2$`,
+        block,
+        '$db2$;',
+      ].join('\n')
+    }
+
+    /**
+     * Db2 脚本切分：例程/触发器的 BEGIN...END 内部不切分，并正确配平
+     * IF / WHILE / LOOP / FOR / CASE 与 END xxx（FOR EACH ROW、FOR UPDATE 不算块）。
+     */
+    function db2SplitStatements(source) {
+      const statements = []
+      let current = ''
+      let routine = false
+      let depth = 0
+      let lastWord = ''
+      const flush = () => {
+        if (current.trim() !== '') statements.push(current.trim())
+        current = ''
+        routine = false
+        depth = 0
+        lastWord = ''
+      }
+      const startsCreate = (text) => /^CREATE\b/i.test(text.replace(/^(?:\s|--[^\n]*\n?|\/\*[\s\S]*?\*\/)*/, ''))
+      for (const part of mysqlParts(source)) {
+        if (part.kind !== 'code') {
+          current += part.text
+          continue
+        }
+        let index = 0
+        while (index < part.text.length) {
+          const char = part.text[index]
+          if (char === ';' && !(routine && depth > 0)) {
+            flush()
+            index += 1
+            continue
+          }
+          if (/[A-Za-z_]/.test(char)) {
+            let end = index + 1
+            while (end < part.text.length && /[A-Za-z0-9_$]/.test(part.text[end])) end += 1
+            const word = part.text.slice(index, end)
+            const upper = word.toUpperCase()
+            if (!routine && startsCreate(current)
+              && (upper === 'PROCEDURE' || upper === 'FUNCTION' || upper === 'TRIGGER')) {
+              routine = true
+            } else if (routine) {
+              if (upper === 'BEGIN') depth += 1
+              else if (upper === 'END') {
+                depth = Math.max(0, depth - 1)
+              } else if (upper === 'IF') {
+                let look = end
+                while (look < part.text.length && /\s/.test(part.text[look])) look += 1
+                if (part.text[look] !== '(') depth += 1
+              } else if (upper === 'WHILE' || upper === 'LOOP') {
+                if (lastWord !== 'END') depth += 1
+              } else if (upper === 'FOR') {
+                let look = end
+                while (look < part.text.length && /\s/.test(part.text[look])) look += 1
+                let next = ''
+                while (look < part.text.length && /[A-Za-z_]/.test(part.text[look])) {
+                  next += part.text[look]
+                  look += 1
+                }
+                // FOR EACH ROW / FOR UPDATE / FOR READ ONLY 都不是循环块
+                if (!/^(EACH|ROW|UPDATE|READ|SHARE|FETCH|WITH)$/i.test(next) && lastWord !== 'END') depth += 1
+              } else if (upper === 'CASE') {
+                if (lastWord !== 'END') depth += 1
+              }
+            }
+            lastWord = upper
+            current += word
+            index = end
+            continue
+          }
+          current += char
+          if (!/\s/.test(char)) lastWord = ''
+          index += 1
+        }
+      }
+      flush()
+      return statements
+    }
+
+    /**
+     * Db2 SYNONYM / ALIAS → PG 视图。目标端没有同义词；用同名视图承接，
+     * 简单单表视图在 PG 里自动可更新（INSERT/UPDATE/DELETE 直接穿透到基表），
+     * 复杂视图（JOIN/聚合）只读，需要写入时再补 INSTEAD OF 触发器。
+     */
+    function db2ConvertSynonym(statement, ctx) {
+      const match = /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:SYNONYM|ALIAS)\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s+FOR\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s*;?\s*$/i.exec(statement.trim())
+      if (match === null) {
+        ctx.warn('db2.synonym')
+        ctx.warn('needsAgent')
+        return `-- Db2 SYNONYM/ALIAS 无法解析，需人工改写：${statement.replace(/\s+/g, ' ').slice(0, 200)}`
+      }
+      ctx.warn('db2.synonymView')
+      return ensureTerminator(`CREATE OR REPLACE VIEW ${match[1].replace(/\s+/g, '')} AS SELECT * FROM ${match[2].replace(/\s+/g, '')}`)
+    }
+
+    /** 本地转换入口：Db2 源走独立规则（目标为 PostgreSQL / HGDB-V9-PostgreSQL）。 */
+    /** @param {string} source @param {ConversionOptions} [options] */
+    function convertDb2Locally(source, options = {}) {
+      if (options.target === 'mysql') {
+        // Db2 源到 MySQL 兼容目标不在本地规则覆盖范围内，交给 AI 并明确标注
+        return {
+          text: source,
+          applied: [],
+          warnings: ['needsAgent', 'db2.targetMysqlUnsupported'],
+        }
+      }
+      const counts = {}
+      const warnings = new Set()
+      const notes = []
+      const bucket = createSampleBucket()
+      const ctx = {
+        count(id, value = 1) {
+          counts[id] = (counts[id] ?? 0) + value
+        },
+        warn(id) { warnings.add(id) },
+        sample(id, before, after, line) { bucket.add(id, before, after, line) },
+      }
+      const header = /CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW|INDEX|UNIQUE\s+INDEX|SEQUENCE|TRIGGER|PROCEDURE|FUNCTION|TYPE|DISTINCT\s+TYPE|SYNONYM|ALIAS)\s+("(?:[^"]|"")*"|[\w$#]+)/i.exec(source)
+      const headerSchema = header === null ? '' : header[1].replace(/"/g, '')
+      // INSERT/UPDATE/DELETE/MERGE 没有 CREATE 头，从语句里的 schema 前缀推导
+      const dmlSchema = /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO|CALL|FROM|JOIN|TABLE\s*\()\s*(?:"([^"]+)"|([A-Za-z_][\w$#]*))\s*\./i.exec(source)
+      const sourceSchema = headerSchema !== '' ? headerSchema : dmlSchema === null ? '' : (dmlSchema[1] ?? dmlSchema[2])
+      const targetSchema = typeof options.schema === 'string' ? options.schema : ''
+      const statements = db2SplitStatements(source)
+      const converted = []
+      for (const rawStatement of statements) {
+        const { leading, body } = mysqlSplitLeading(rawStatement)
+        if (body.trim() === '') {
+          converted.push(leading.trimEnd())
+          continue
+        }
+        let text
+        if (/^COMMENT\s+ON\b/i.test(body)) text = ensureTerminator(db2RewriteQuery(body))
+        else if (/^CREATE\s+TABLE\b/i.test(body) && /\b(?:DATA\s+INITIALLY\s+DEFERRED|REFRESH\s+DEFERRED)\b/i.test(body)) text = db2ConvertView(body, ctx)
+        else if (/^CREATE\s+TABLE\b/i.test(body)) text = db2ConvertTable(body, options, ctx, notes)
+        else if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(body)) text = db2ConvertIndex(body, ctx)
+        else if (/^CREATE\s+SEQUENCE\b/i.test(body)) text = db2ConvertSequence(body, ctx)
+        else if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+QUERY\s+TABLE|VIEW)\b/i.test(body)) text = db2ConvertView(body, ctx)
+        else if (/^CREATE\s+(?:OR\s+REPLACE\s+)?TRIGGER\b/i.test(body)) text = db2ConvertTrigger(body, ctx, options)
+        else if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION)\b/i.test(body)) text = db2ConvertRoutine(body, ctx)
+        else if (/^CREATE\s+(?:DISTINCT\s+)?TYPE\b/i.test(body)) {
+          const typeMatch = /^CREATE\s+(DISTINCT\s+)?TYPE\s+("(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|[\w$#]+(?:\s*\.\s*[\w$#]+)?)\s+AS\s+([\s\S]+)$/i.exec(body)
+          if (typeMatch !== null && typeMatch[1] !== undefined) {
+            const sourceType = /^([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\([^)]*\))?/.exec(typeMatch[3])
+            const convertedType = sourceType === null ? null : db2ColumnType(sourceType[1], sourceType[2] ?? '', false, ctx)
+            ctx.warn('db2.distinctType')
+            text = `CREATE DOMAIN ${typeMatch[2].replace(/\s+/g, '')} AS ${convertedType === null ? 'text' : convertedType.type};`
+          } else {
+            ctx.warn('db2.structuredType')
+            ctx.warn('needsAgent')
+            text = null
+          }
+        } else if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:SYNONYM|ALIAS)\b/i.test(body)) {
+          text = db2ConvertSynonym(body, ctx)
+        } else if (/^CREATE\s+SCHEMA\b/i.test(body)) {
+          const schemaMatch = /^CREATE\s+SCHEMA\s+("(?:[^"]|"")*"|[\w$#]+)/i.exec(body)
+          text = schemaMatch === null ? null : `CREATE SCHEMA IF NOT EXISTS ${targetSchema !== '' ? targetSchema : schemaMatch[1]};`
+        } else {
+          text = ensureTerminator(db2RewriteQuery(body))
+        }
+        if (text === null || text.trim() === '') continue
+        text = db2RewriteSchema(text, sourceSchema, targetSchema)
+        text = normalizeQuotedIdentifiers(text)
+        converted.push(`${leading}${text}`.trimEnd())
+      }
+      const text = converted.join('\n\n').trim()
+      for (const id of ['db2.decfloat', 'db2.graphic', 'db2.forBitData', 'db2.unknownType', 'db2.mqt', 'db2.triggerCommit', 'db2.statementTrigger']) {
+        if (warnings.has(id)) ctx.count(id)
+      }
+      return {
+        text: text === '' ? '' : `${text}\n`,
+        applied: Object.keys(counts).map((id) => {
+          const entry = { id, count: counts[id] }
+          const samples = bucket.listOf(id)
+          if (samples !== undefined && samples.length > 0) entry.samples = samples
+          return entry
+        }),
+        warnings: [...warnings],
+        notes,
+      }
+    }
+    /* @db2-rules:end */
+
     /** 本地转换入口：MySQL 源走独立规则，不套用 Oracle 兼容模式。 */
     /** @param {string} source @param {ConversionOptions} [options] */
     function convertMysqlLocally(source, options = {}) {
@@ -8711,7 +9609,7 @@ ${disable}`,
 
     /** Display name of a database engine. */
     /** Source engines the workbench can read from, and target engines it can execute into. */
-    const SOURCE_KINDS = ['oracle', 'mysql']
+    const SOURCE_KINDS = ['oracle', 'mysql', 'db2']
     const TARGET_KINDS = ['hgdb', 'postgresql', 'hgdb-oracle', 'hgdb-mysql']
     const SYSTEM_SCHEMAS = new Set(['mysql', 'information_schema', 'performance_schema', 'sys'])
     const isSystemSchema = (name) => typeof name === 'string' && SYSTEM_SCHEMAS.has(name.trim().toLowerCase())
@@ -8721,6 +9619,7 @@ ${disable}`,
     const defaultPortFor = (kind) => {
       if (kind === 'oracle' || kind === 'hgdb-oracle') return '1521'
       if (kind === 'mysql' || kind === 'hgdb-mysql') return '3306'
+      if (kind === 'db2') return '50000'
       // HighGo ships its PostgreSQL-protocol listener on 5866; a plain
       // PostgreSQL server keeps the standard 5432.
       if (kind === 'hgdb' || kind === 'hgdb-pg') return '5866'
@@ -8756,6 +9655,7 @@ ${disable}`,
     function engineLabel(engine) {
       if (engine === 'oracle') return 'Oracle'
       if (engine === 'mysql') return 'MySQL'
+      if (engine === 'db2') return 'Db2'
       if (engine === 'sqlserver') return 'SQL Server'
       if (engine === 'postgresql') return 'PostgreSQL'
       if (engine === 'hgdb') return 'HGDB-V9-PostgreSQL'
@@ -8814,7 +9714,7 @@ ${disable}`,
       return list.filter(file => keep.has(file.id))
     }
 
-    const PLUGIN_VERSION = '1.0.10' // fallback only; the host serves the real version
+    const PLUGIN_VERSION = '1.1.0' // fallback only; the host serves the real version
     /** 反馈通道：设置页「关于」展示，纯静态文本，不联网。 */
     const FEEDBACK_EMAIL = '517344244@163.com'
     const FEEDBACK_ISSUES = 'https://github.com/qiuzhenchao/hgdb-convert-studio/issues'
@@ -9019,6 +9919,15 @@ ${disable}`,
         color: '#4169E1',
         paths: ['M23.5594 14.7228a.5269.5269 0 0 0-.0563-.1191c-.139-.2632-.4768-.3418-1.0074-.2321-1.6533.3411-2.2935.1312-2.5256-.0191 1.342-2.0482 2.445-4.522 3.0411-6.8297.2714-1.0507.7982-3.5237.1222-4.7316a1.5641 1.5641 0 0 0-.1509-.235C21.6931.9086 19.8007.0248 17.5099.0005c-1.4947-.0158-2.7705.3461-3.1161.4794a9.449 9.449 0 0 0-.5159-.0816 8.044 8.044 0 0 0-1.3114-.1278c-1.1822-.0184-2.2038.2642-3.0498.8406-.8573-.3211-4.7888-1.645-7.2219.0788C.9359 2.1526.3086 3.8733.4302 6.3043c.0409.818.5069 3.334 1.2423 5.7436.4598 1.5065.9387 2.7019 1.4334 3.582.553.9942 1.1259 1.5933 1.7143 1.7895.4474.1491 1.1327.1441 1.8581-.7279.8012-.9635 1.5903-1.8258 1.9446-2.2069.4351.2355.9064.3625 1.39.3772a.0569.0569 0 0 0 .0004.0041 11.0312 11.0312 0 0 0-.2472.3054c-.3389.4302-.4094.5197-1.5002.7443-.3102.064-1.1344.2339-1.1464.8115-.0025.1224.0329.2309.0919.3268.2269.4231.9216.6097 1.015.6331 1.3345.3335 2.5044.092 3.3714-.6787-.017 2.231.0775 4.4174.3454 5.0874.2212.5529.7618 1.9045 2.4692 1.9043.2505 0 .5263-.0291.8296-.0941 1.7819-.3821 2.5557-1.1696 2.855-2.9059.1503-.8707.4016-2.8753.5388-4.1012.0169-.0703.0357-.1207.057-.1362.0007-.0005.0697-.0471.4272.0307a.3673.3673 0 0 0 .0443.0068l.2539.0223.0149.001c.8468.0384 1.9114-.1426 2.5312-.4308.6438-.2988 1.8057-1.0323 1.5951-1.6698zM2.371 11.8765c-.7435-2.4358-1.1779-4.8851-1.2123-5.5719-.1086-2.1714.4171-3.6829 1.5623-4.4927 1.8367-1.2986 4.8398-.5408 6.108-.13-.0032.0032-.0066.0061-.0098.0094-2.0238 2.044-1.9758 5.536-1.9708 5.7495-.0002.0823.0066.1989.0162.3593.0348.5873.0996 1.6804-.0735 2.9184-.1609 1.1504.1937 2.2764.9728 3.0892.0806.0841.1648.1631.2518.2374-.3468.3714-1.1004 1.1926-1.9025 2.1576-.5677.6825-.9597.5517-1.0886.5087-.3919-.1307-.813-.5871-1.2381-1.3223-.4796-.839-.9635-2.0317-1.4155-3.5126zm6.0072 5.0871c-.1711-.0428-.3271-.1132-.4322-.1772.0889-.0394.2374-.0902.4833-.1409 1.2833-.2641 1.4815-.4506 1.9143-1.0002.0992-.126.2116-.2687.3673-.4426a.3549.3549 0 0 0 .0737-.1298c.1708-.1513.2724-.1099.4369-.0417.156.0646.3078.26.3695.4752.0291.1016.0619.2945-.0452.4444-.9043 1.2658-2.2216 1.2494-3.1676 1.0128zm2.094-3.988-.0525.141c-.133.3566-.2567.6881-.3334 1.003-.6674-.0021-1.3168-.2872-1.8105-.8024-.6279-.6551-.9131-1.5664-.7825-2.5004.1828-1.3079.1153-2.4468.079-3.0586-.005-.0857-.0095-.1607-.0122-.2199.2957-.2621 1.6659-.9962 2.6429-.7724.4459.1022.7176.4057.8305.928.5846 2.7038.0774 3.8307-.3302 4.7363-.084.1866-.1633.3629-.2311.5454zm7.3637 4.5725c-.0169.1768-.0358.376-.0618.5959l-.146.4383a.3547.3547 0 0 0-.0182.1077c-.0059.4747-.054.6489-.115.8693-.0634.2292-.1353.4891-.1794 1.0575-.11 1.4143-.8782 2.2267-2.4172 2.5565-1.5155.3251-1.7843-.4968-2.0212-1.2217a6.5824 6.5824 0 0 0-.0769-.2266c-.2154-.5858-.1911-1.4119-.1574-2.5551.0165-.5612-.0249-1.9013-.3302-2.6462.0044-.2932.0106-.5909.019-.8918a.3529.3529 0 0 0-.0153-.1126 1.4927 1.4927 0 0 0-.0439-.208c-.1226-.4283-.4213-.7866-.7797-.9351-.1424-.059-.4038-.1672-.7178-.0869.067-.276.1831-.5875.309-.9249l.0529-.142c.0595-.16.134-.3257.213-.5012.4265-.9476 1.0106-2.2453.3766-5.1772-.2374-1.0981-1.0304-1.6343-2.2324-1.5098-.7207.0746-1.3799.3654-1.7088.5321a5.6716 5.6716 0 0 0-.1958.1041c.0918-1.1064.4386-3.1741 1.7357-4.4823a4.0306 4.0306 0 0 1 .3033-.276.3532.3532 0 0 0 .1447-.0644c.7524-.5706 1.6945-.8506 2.802-.8325.4091.0067.8017.0339 1.1742.081 1.939.3544 3.2439 1.4468 4.0359 2.3827.8143.9623 1.2552 1.9315 1.4312 2.4543-1.3232-.1346-2.2234.1268-2.6797.779-.9926 1.4189.543 4.1729 1.2811 5.4964.1353.2426.2522.4522.2889.5413.2403.5825.5515.9713.7787 1.2552.0696.087.1372.1714.1885.245-.4008.1155-1.1208.3825-1.0552 1.717-.0123.1563-.0423.4469-.0834.8148-.0461.2077-.0702.4603-.0994.7662zm.8905-1.6211c-.0405-.8316.2691-.9185.5967-1.0105a2.8566 2.8566 0 0 0 .135-.0406 1.202 1.202 0 0 0 .1342.103c.5703.3765 1.5823.4213 3.0068.1344-.2016.1769-.5189.3994-.9533.6011-.4098.1903-1.0957.333-1.7473.3636-.7197.0336-1.0859-.0807-1.1721-.151zm.5695-9.2712c-.0059.3508-.0542.6692-.1054 1.0017-.055.3576-.112.7274-.1264 1.1762-.0142.4368.0404.8909.0932 1.3301.1066.887.216 1.8003-.2075 2.7014a3.5272 3.5272 0 0 1-.1876-.3856c-.0527-.1276-.1669-.3326-.3251-.6162-.6156-1.1041-2.0574-3.6896-1.3193-4.7446.3795-.5427 1.3408-.5661 2.1781-.463zm.2284 7.0137a12.3762 12.3762 0 0 0-.0853-.1074l-.0355-.0444c.7262-1.1995.5842-2.3862.4578-3.4385-.0519-.4318-.1009-.8396-.0885-1.2226.0129-.4061.0666-.7543.1185-1.0911.0639-.415.1288-.8443.1109-1.3505.0134-.0531.0188-.1158.0118-.1902-.0457-.4855-.5999-1.938-1.7294-3.253-.6076-.7073-1.4896-1.4972-2.6889-2.0395.5251-.1066 1.2328-.2035 2.0244-.1859 2.0515.0456 3.6746.8135 4.8242 2.2824a.908.908 0 0 1 .0667.1002c.7231 1.3556-.2762 6.2751-2.9867 10.5405zm-8.8166-6.1162c-.025.1794-.3089.4225-.6211.4225a.5821.5821 0 0 1-.0809-.0056c-.1873-.026-.3765-.144-.5059-.3156-.0458-.0605-.1203-.178-.1055-.2844.0055-.0401.0261-.0985.0925-.1488.1182-.0894.3518-.1226.6096-.0867.3163.0441.6426.1938.6113.4186zm7.9305-.4114c.0111.0792-.049.201-.1531.3102-.0683.0717-.212.1961-.4079.2232a.5456.5456 0 0 1-.075.0052c-.2935 0-.5414-.2344-.5607-.3717-.024-.1765.2641-.3106.5611-.352.297-.0414.6111.0088.6356.1851z'],
       },
+      /* Db2：IBM Carbon Design System 官方 ibm--db2 图标（32×32，Apache-2.0）。 */
+      db2: {
+        color: '#0F62FE',
+        viewBox: '0 0 32 32',
+        paths: [
+          'm16,13c-3.4207,0-6,1.5049-6,3.5v8c0,1.9951,2.5793,3.5,6,3.5s6-1.5049,6-3.5v-8c0-1.9951-2.5793-3.5-6-3.5Zm0,2c2.4814,0,4,.9712,4,1.5s-1.5186,1.5-4,1.5-4-.9712-4-1.5,1.5186-1.5,4-1.5Zm0,11c-2.4814,0-4-.9712-4-1.5v-1.3525c1.0469.5342,2.4331.8525,4,.8525s2.9531-.3184,4-.8525v1.3525c0,.5288-1.5186,1.5-4,1.5Zm0-4c-2.4814,0-4-.9712-4-1.5v-1.3525c1.0469.5342,2.4331.8525,4,.8525s2.9531-.3184,4-.8525v1.3525c0,.5288-1.5186,1.5-4,1.5Z',
+          'm30,15.5c0,3.08-2.14,5.65-5.0099,6.3199v-2.0699c1.75-.62,3.0099-2.28,3.0099-4.25,0-2.33-1.83-4.29-4.15-4.4801l-.81-.0599-.1-.8099c-.43-3.5-3.42-6.15-6.94-6.15-3.53,0-6.52,2.65-6.95,6.15l-.1.8099-.81.0599c-2.32.1901-4.14,2.1501-4.14,4.4801,0,1.96,1.25,3.62,2.9901,4.24v2.08c-2.86-.6799-4.9901-3.25-4.9901-6.3199,0-3.1,2.22-5.75,5.2-6.36.86-4.1201,4.52-7.14,8.8-7.14,4.27,0,7.9301,3.0199,8.8,7.14,2.97.61,5.2,3.26,5.2,6.36Z',
+        ],
+      },
       /* MySQL 海豚字标（Simple Icons，CC0）。 */
       mysql: {
         color: '#4479A1',
@@ -9051,7 +9960,7 @@ ${disable}`,
       return h('svg', {
         width: size,
         height: size,
-        viewBox: '0 0 24 24',
+        viewBox: mark.viewBox ?? '0 0 24 24',
         fill: stroked ? 'none' : mark.color,
         fillRule: mark.fillRule,
         stroke: stroked ? mark.color : 'none',
@@ -10972,9 +11881,10 @@ ${disable}`,
         const targetId = editing ? (task.targetId ?? '') : ''
         const targetConn = connections.find(conn => conn.id === targetId)
         const seededDialect = editing && task.origin !== 'source'
-          ? (['oracle', 'mysql', 'sqlserver'].includes(task.sqlDialect)
+          ? (['oracle', 'mysql', 'db2', 'sqlserver'].includes(task.sqlDialect)
             ? task.sqlDialect
-            : (looksLikeMysql((files.find(file => file.taskId === task.id) ?? {}).sql ?? '') ? 'mysql' : 'oracle'))
+            : (looksLikeMysql((files.find(file => file.taskId === task.id) ?? {}).sql ?? '') ? 'mysql'
+              : looksLikeDb2((files.find(file => file.taskId === task.id) ?? {}).sql ?? '') ? 'db2' : 'oracle'))
           : 'oracle'
         setWizard({
           originalTask: editing ? task : undefined,
@@ -11442,16 +12352,22 @@ ${disable}`,
           ? ''
           : (conn.kind === 'mysql' ? conn.database : (conn.schema || conn.user))
         const requestedSchema = typeof options.schema === 'string' ? options.schema.trim() : ''
-        // 任务里可能残留连接修改前的系统库名（如 mysql）；优先用连接当前的默认库，避免读取系统对象。
-        const readSchema = requestedSchema === '' || isSystemSchema(requestedSchema)
-          ? connDefaultSchema
-          : requestedSchema
+        // Db2：源 schema 来自连接（默认 schema / 用户名），任务里的 schema 是目标库 schema，
+        // 直接拿来查 Db2 目录会得到 0 个对象。大小写交给读取器兜底（DB2ADMIN / db2admin 都可）。
+        const readSchema = conn !== undefined && conn.kind === 'db2'
+          ? String(conn.schema || conn.user || '').trim()
+          : (requestedSchema === '' || isSystemSchema(requestedSchema) ? connDefaultSchema : requestedSchema)
         if (conn === undefined) {
           setStatus({ text: t('readSourceMissing'), kind: 'error' })
           return
         }
         if (!isSourceKind(conn.kind)) {
           setStatus({ text: t('readUnsupported', { engine: engineLabel(conn.kind) }), kind: 'error' })
+          return
+        }
+        // Db2 必须有密码；密码在重载/迁移后解密失败时给出可操作提示，而不是让驱动抛“密码长度为 0”
+        if (conn.kind === 'db2' && String(conn.password ?? '') === '') {
+          setStatus({ text: t('connPasswordMissing'), kind: 'error' })
           return
         }
         const allowedTypes = objectTypesFor(conn.kind)
@@ -11884,6 +12800,7 @@ ${disable}`,
               options: [
                 { value: 'oracle', label: 'Oracle' },
                 { value: 'mysql', label: 'MySQL' },
+                { value: 'db2', label: 'Db2' },
                 { value: 'sqlserver', label: 'SQL Server' },
               ],
               onChange: (next) => wiz({ sqlDialect: next }),
@@ -12010,7 +12927,7 @@ ${disable}`,
             h('div', { className: 'hch-summary' },
               summaryRow(t('taskSummaryOrigin'), originText),
               wizard.mode === 'local'
-                ? summaryRow(t('taskSqlDialect'), wizard.sqlDialect === 'mysql' ? 'MySQL' : wizard.sqlDialect === 'sqlserver' ? 'SQL Server' : 'Oracle')
+                ? summaryRow(t('taskSqlDialect'), wizard.sqlDialect === 'mysql' ? 'MySQL' : wizard.sqlDialect === 'db2' ? 'Db2' : wizard.sqlDialect === 'sqlserver' ? 'SQL Server' : 'Oracle')
                 : null,
               summaryRow(t('taskSummaryTarget'), targetName === undefined ? '\u2014' : targetName.name),
               summaryRow(t('taskSummarySchema'), wizard.schema.trim() === '' ? t('taskSchemaInherit') : wizard.schema.trim()),
@@ -12248,7 +13165,7 @@ ${disable}`,
               schema: typeof backup.task.schema === 'string' ? backup.task.schema : '',
               sourceId: '', targetId: '', compat: backup.task.compat === true,
               compatMode: taskCompatMode(backup.task),
-              sqlDialect: ['mysql', 'sqlserver'].includes(backup.task.sqlDialect) ? backup.task.sqlDialect : 'oracle',
+              sqlDialect: ['mysql', 'db2', 'sqlserver'].includes(backup.task.sqlDialect) ? backup.task.sqlDialect : 'oracle',
               objectCount: backup.files.length, createdAt: now, updatedAt: now,
               lastReadMetrics: restoreTaskMetrics(backup.task.lastReadMetrics),
               lastExecMetrics: restoreTaskMetrics(backup.task.lastExecMetrics),
@@ -12624,13 +13541,14 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
         const taskDialect = task !== undefined && task.origin !== 'source'
           ? task.sqlDialect
           : ''
-        if (taskDialect === 'oracle' || taskDialect === 'mysql' || taskDialect === 'sqlserver') return taskDialect
+        if (taskDialect === 'oracle' || taskDialect === 'mysql' || taskDialect === 'db2' || taskDialect === 'sqlserver') return taskDialect
         const id = typeof file.sourceId === 'string' && file.sourceId !== ''
           ? file.sourceId
           : (task !== undefined && task.origin === 'source' ? task.sourceId : '')
         const conn = connections.find(item => item.id === id)
-        if (conn !== undefined) return conn.kind === 'mysql' ? 'mysql' : 'oracle'
-        return looksLikeMysql(file.sql) ? 'mysql' : 'oracle'
+        if (conn !== undefined) return conn.kind === 'mysql' ? 'mysql' : conn.kind === 'db2' ? 'db2' : 'oracle'
+        if (looksLikeMysql(file.sql)) return 'mysql'
+        return looksLikeDb2(file.sql) ? 'db2' : 'oracle'
       }
       const resultDialect = targetDialectForTask(activeTask, connections, compat ? 'oracle' : 'postgresql')
       const conversionTarget = resultDialect === 'mysql' ? 'mysql' : 'pg'
@@ -12930,7 +13848,11 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
           if (resultDialect === 'postgresql') {
             for (const binding of pgTriggerBindings(file.result)) declared.push(binding.table, binding.routine)
           }
-          return [...declared, ...(cached?.items.map(item => item.name) ?? [])]
+          const fromCache = (cached?.items ?? [])
+            .map(item => item.name)
+            // 旧版本缓存可能把类型名/伪表当依赖（varchar、SYSDUMMY1 等），读取时也过滤掉
+            .filter(name => !DEPENDENCY_STOPWORDS.has(dependencyIdent(name)))
+          return [...declared, ...fromCache]
         }
         let cycle
         let ambiguous
@@ -12949,7 +13871,9 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
         const review = targets.map(file => {
           const definitions = localSqlTreeGroups(file.result)
           const drops = dropRebuildFlags(file.result)
-          const refs = [...new Set(depsOfFile(file))].filter(name => !created.has(dependencyIdent(name)))
+          const refs = [...new Set(depsOfFile(file))]
+            .filter(name => !created.has(dependencyIdent(name)))
+            .filter(name => !DEPENDENCY_STOPWORDS.has(dependencyIdent(name)))
           const dynamic = /\b(?:EXECUTE\s+IMMEDIATE|DBMS_SQL\s*\.|PREPARE\s+\w+\s+FROM|EXECUTE\s+(?!FUNCTION\b|PROCEDURE\b)\w+[\s;])/i.test(stripSqlNoise(file.result))
           const alterPattern = new RegExp('\\bALTER\\s+(?:TABLE|VIEW|SEQUENCE|INDEX)\\s+(?:IF\\s+EXISTS\\s+)?(' + DROP_NAME + ')', 'gi')
           const alters = [...stripSqlNoise(file.result).matchAll(alterPattern)].map(match => match[1])
@@ -13562,7 +14486,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
         if (!sourceStillCurrent()) return
         if (outcome?.ok) {
           const converted = onlineConversionResult(outcome.text, {
-            compat: conversion.engine === 'mysql' ? false : conversion.dialect === 'oracle',
+            compat: conversion.engine === 'mysql' || conversion.engine === 'db2' ? false : conversion.dialect === 'oracle',
             sourceSql: conversion.sourceSql,
             autonomousMessage: t('pgAutonomousUnsupported'),
             packageMessage: t('pgPackageNeedsRewrite'),
@@ -13576,7 +14500,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
             note: '',
             aiConverted: true,
             applied: [],
-            warnings: (conversion.engine === 'mysql' ? MYSQL_WARNINGS : LOCAL_WARNINGS)
+            warnings: (conversion.engine === 'mysql' ? MYSQL_WARNINGS : conversion.engine === 'db2' ? DB2_WARNINGS : LOCAL_WARNINGS)
               .filter(warning => warning.pattern !== null && warning.pattern.test(converted.text))
               .map(warning => warning.id),
             durationMs: Date.now() - conversion.startedAt,
@@ -13748,6 +14672,18 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
         if (draft.kind === 'mysql' || draft.kind === 'hgdb-mysql') savedDraft.schema = ''
         const exists = connections.some(item => item.id === draft.id)
         const previousConn = connections.find(item => item.id === draft.id)
+        // 编辑已有 Db2 连接时，空密码不要覆盖已保存的密码（常见于只改 schema/端口后保存，
+        // 或密码解密失败时直接保存）。否则下一次读取会收到“密码长度为 0”。
+        if (previousConn !== undefined && savedDraft.kind === 'db2' && String(savedDraft.password ?? '') === '') {
+          if (typeof previousConn.password === 'string' && previousConn.password !== '') {
+            savedDraft.password = previousConn.password
+            savedDraft.passwordSaved = true
+          } else if (previousConn.passwordEnc !== undefined) {
+            savedDraft.passwordEnc = previousConn.passwordEnc
+            savedDraft.passwordProtected = previousConn.passwordProtected
+            savedDraft.passwordUnreadable = previousConn.passwordUnreadable === true
+          }
+        }
         const defaultSchemaOf = (conn) => {
           if (conn === undefined || conn === null) return ''
           if (conn.kind === 'mysql' || conn.kind === 'hgdb-mysql') return conn.database
@@ -13873,6 +14809,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
       const connKindLabel = (kind) => {
         if (kind === 'oracle') return t('connKindOracle')
         if (kind === 'mysql') return t('connKindMysql')
+        if (kind === 'db2') return t('connKindDb2')
         if (kind === 'hgdb-oracle') return t('connKindHgdbOracle')
         if (kind === 'hgdb-mysql') return t('connKindHgdbMysql')
         if (kind === 'postgresql') return t('connKindPostgresql')
@@ -13942,6 +14879,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
               ? [
                 { value: 'oracle', label: t('connKindOracle'), brand: 'oracle' },
                 { value: 'mysql', label: t('connKindMysql'), brand: 'mysql' },
+                { value: 'db2', label: t('connKindDb2'), brand: 'db2' },
               ]
               : [
                 { value: 'hgdb', label: t('connKindHgdbPostgresql'), brand: 'hgdb' },
@@ -13974,7 +14912,9 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
             ? null
             : connField('conn-schema', t('connSchema'), h('input', {
               id: 'conn-schema', className: 'hcs-input', type: 'text', value: connDraft.schema,
-              placeholder: connDraft.kind === 'oracle' || connDraft.kind === 'hgdb-oracle' ? t('connSchemaOwnerPlaceholder') : t('connSchemaPlaceholder'),
+              placeholder: connDraft.kind === 'oracle' || connDraft.kind === 'hgdb-oracle'
+                  ? t('connSchemaOwnerPlaceholder')
+                  : connDraft.kind === 'db2' ? t('connSchemaDb2Placeholder') : t('connSchemaPlaceholder'),
               onChange: (event) => setConnDraft({ ...connDraft, schema: event.target.value }),
             }))),
         h('div', { className: 'hcs-connRow' },
@@ -14657,7 +15597,7 @@ th{background:#fdf1e7}td{white-space:pre-wrap;overflow-wrap:anywhere}
           { id: 'routineDateFormat', pattern: /\bDATE_FORMAT\s*\(/i },
           { id: 'routineUserVar', pattern: /@[A-Za-z_][\w$]*/ },
         ]
-        for (const { id, pattern } of [...LOCAL_WARNINGS, ...MYSQL_WARNINGS, ...extra]) {
+        for (const { id, pattern } of [...LOCAL_WARNINGS, ...MYSQL_WARNINGS, ...DB2_WARNINGS, ...extra]) {
           if (!active.warnings.includes(id)) continue
           const flags = pattern.flags.replace(/[gm]/g, '') + 'gm'
           const starts = new Set(hits[id] ?? [])

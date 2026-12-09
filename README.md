@@ -1,6 +1,6 @@
 # HGDB Convert Studio
 
-运行在 DeepSeek Harness（DSH）里的数据库迁移工作台：把 Oracle / MySQL 的对象读进来，转换成目标库可执行的 SQL，并在同一个界面里完成依赖分析、差异复核、批量执行和报告导出。
+运行在 DeepSeek Harness（DSH）里的数据库迁移工作台：把 Oracle / MySQL / Db2 的对象读进来，转换成目标库可执行的 SQL，并在同一个界面里完成依赖分析、差异复核、批量执行和报告导出。
 
 - **不连生产库也能干活**：粘贴或导入 SQL，本地规则先转一遍，复杂的例程再交给 AI。
 - **执行前先看清楚**：源/结果逐行 diff、命中规则、风险、依赖缺失，确认后才落库。
@@ -21,6 +21,7 @@
 | --- | --- | --- | --- |
 | 源库 | Oracle | Host 侧 JDBC，一条查询取对象清单 + 6 路并行抓 DDL | 本地规则 / AI |
 | 源库 | MySQL | Host 侧 JDBC，`information_schema` + `SHOW CREATE` | 本地规则 / AI |
+| 源库 | Db2 for LUW | Host 侧 JDBC（IBM JCC），`SYSCAT` 目录视图重建 DDL + 外键/对象依赖排序 | 本地规则 / AI |
 | 源库 | SQL Server | 暂不支持直连读取 | 仅 AI 在线转换 |
 | 目标库 | PostgreSQL | 官方 PostgreSQL JDBC 驱动，`jdbc:postgresql://` | 与 HGDB-V9-PostgreSQL 共用 |
 | 目标库 | HGDB-V9-PostgreSQL | PostgreSQL 协议 | 标准 PG 写法 |
@@ -33,8 +34,8 @@
 
 ### 读取与依赖
 
-- 按对象类型读取：表、视图、物化视图、函数、过程、包、包体、触发器、类型、序列、同义词、JOB（MySQL 另含 EVENT）。
-- 依赖是**两层**的：先给静态识别结果兜底（FROM / JOIN / REFERENCES / CALL / EXECUTE FUNCTION 等），再连源库读真实依赖（Oracle `ALL_DEPENDENCIES`；MySQL 外键、视图与例程体引用）。
+- 按对象类型读取：表、视图、物化视图、函数、过程、包、包体、触发器、类型、序列、同义词、JOB（MySQL 另含 EVENT；Db2 为表、视图、物化视图、函数、过程、触发器、序列、类型、同义词）。
+- 依赖是**两层**的：先给静态识别结果兜底（FROM / JOIN / REFERENCES / CALL / EXECUTE FUNCTION 等），再连源库读真实依赖（Oracle `ALL_DEPENDENCIES`；MySQL 外键、视图与例程体引用；Db2 `SYSCAT.TABDEP` / `ROUTINEDEP` / `TRIGDEP` / `REFERENCES`）。
 - 依赖项带 DDL、可展开查看，并标注「工作台已有 / 仅源库」；「获取对象时自动读取依赖」开启后，读取完成即批量预取。
 
 ### 转换
@@ -86,7 +87,7 @@ dsh plugin --profile <profile> add "git+https://github.com/qiuzhenchao/hgdb-conv
 ### 方式三：npm
 
 ```bash
-dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.0.5
+dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.1.0
 ```
 
 ### 方式四：插件市场
@@ -97,7 +98,7 @@ dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.0.5
 
 ## 五分钟上手
 
-1. **建连接**：连接管理 → 左栏加源库（Oracle / MySQL）、右栏加目标库（HGDB-V9 三种形态，最后一项是原生 PostgreSQL）→ 「测试连接」会显示真实内核版本。
+1. **建连接**：连接管理 → 左栏加源库（Oracle / MySQL / Db2）、右栏加目标库（HGDB-V9 三种形态，最后一项是原生 PostgreSQL）→ 「测试连接」会显示真实内核版本。
 2. **建任务**：任务中心 → 新建任务，填名称、来源方式、源库与目标库、目标 schema，勾选要读的对象类型。
 3. **拿 SQL**：源库任务点「读取」；本地 SQL 任务直接导入文件或粘贴。
 4. **转一遍**：选中文件 → 「本地转换」；复杂例程用「AI 在线转换」。
@@ -173,6 +174,7 @@ dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.0.5
 | HGDB-V9-Oracle | 1521 | Oracle 兼容实例（`ivorysql_ora` 等），库常用 `highgo`；仍走 PostgreSQL 协议，任务默认开兼容模式 |
 | HGDB-V9-MySQL | 3306 | MySQL 协议端口，库名即默认 schema；执行走 MySQL 驱动 + MySQL 语法 |
 | Oracle（源） | 1521 | 读 `ALL_OBJECTS` / `ALL_DEPENDENCIES` 与 DDL |
+| Db2（源） | 50000 | 读 `SYSCAT` 目录视图重建 DDL；「数据库」填库名，「默认 schema」填业务 schema（如 `DB2ADMIN`） |
 | MySQL（源） | 3306 | 「数据库/服务名」填库名，「默认 schema」留空时用库名 |
 
 连接测试会显示真实内核版本（例如 `连接成功（PostgreSQL 14.x）`）。注意 HGDB-V9-MySQL 与「MySQL 源」是两回事：前者是 HGDB 的 MySQL 协议目标，后者是真正的 MySQL 源库。
@@ -184,6 +186,7 @@ dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.0.5
 | `drivers/postgresql.jar` | PostgreSQL JDBC Driver 42.5.1（官方，BSD-2-Clause） | PostgreSQL / HGDB-V9-PostgreSQL / HGDB-V9-Oracle |
 | `drivers/mysql.jar` | MySQL Connector/J | MySQL 源 / HGDB-V9-MySQL |
 | `drivers/oracle.jar` | Oracle JDBC Driver (ojdbc) | Oracle 源 |
+| `drivers/db2.jar` | IBM Db2 JDBC Driver (JCC, db2jcc4) | Db2 源 |
 
 驱动按插件目录相对解析，不依赖本机安装路径；HGDB-V9-Oracle 需要瀚高提供的驱动时，可放到 `drivers/hgdb-oracle.jar` 或在插件配置里指定。
 
@@ -219,9 +222,9 @@ hgdb-convert-studio/
   docs/DETAIL.md        插件详情页正文
   icon.svg              矢量图标
   assets/icon-180.png   180×180 位图图标（市场卡片用）
-  drivers/              postgresql.jar / mysql.jar / oracle.jar
+  drivers/              postgresql.jar / mysql.jar / oracle.jar / db2.jar
   tools/                Host 侧 Java 工具源码与预编译 classes
-  skills/               oracle-to-hgdb（规则库 + 脚本 + 模板）、mysql-to-hgdb
+  skills/               oracle-to-hgdb（规则库 + 脚本 + 模板）、mysql-to-hgdb、db2-to-hgdb
   sql/                  测试数据脚本（建用户、对象、ERP 样例、事务链路）
   tests/                规则回归、路由守卫与实库矩阵测试
   contrib/              awesome-dsh-plugin 收录条目
@@ -235,6 +238,11 @@ node tests/local-rules.test.mjs
 node tests/route-gate.test.mjs
 node tests/route-guard.test.mjs
 node tests/version-sync.test.mjs
+node tests/default-ports.test.mjs
+node tests/db2-source.test.mjs
+
+# 实库联调记录（Db2 → HGDB-PG 的读取/转换/执行结果）
+# docs/DB2-VERIFICATION.md
 
 # JavaScript 语法检查（需要 typescript devDependency）
 npm i && npm run check:js
@@ -248,6 +256,7 @@ npm i && npm run check:js
 - 转换是语义等价改写，不是字符串替换：自治事务、提交语义、空串与 NULL、ROWNUM 求值时机、包级状态都需要人工复核。
 - MySQL 本地规则只做机械改写；`ON UPDATE CURRENT_TIMESTAMP`、`ENUM`/`SET`、`FULLTEXT`/`SPATIAL`、分区、例程体等会给风险提示，需要 AI 或人工处理。`BIGINT UNSIGNED` 会缩到有符号范围，需确认取值。
 - SQL Server 源暂不支持直连读取与本地规则，只能走 AI 在线转换。
+- Db2 源按标准 PG 写法转换：本地规则覆盖表/约束/索引/序列/视图/MQT（物化视图）/`DISTINCT TYPE`/`SYNONYM`·`ALIAS`（→ 同名视图，简单表自动可写）/行级触发器（含 `WHEN`）/SQL PL 控制流与 `MERGE`（→ `ON CONFLICT`）/标量与表函数；语句级触发器、外部例程与 `HANDLER` 等需 AI 或人工改写。`GENERATED ALWAYS AS IDENTITY` 导存量数据需 `OVERRIDING SYSTEM VALUE`；输出为标准 PostgreSQL 语法（IDENTITY 需 PostgreSQL 10+）。
 - 工具不会擅自对生产库执行 DDL/DML：执行目标、schema 与删除策略都在界面上确认。
 
 ## 第三方组件
@@ -259,6 +268,9 @@ npm i && npm run check:js
 | `drivers/postgresql.jar` | PostgreSQL JDBC Driver | BSD-2-Clause |
 | `drivers/mysql.jar` | MySQL Connector/J | GPL-2.0 + FOSS Exception |
 | `drivers/oracle.jar` | Oracle JDBC Driver (ojdbc) | Oracle Free Use Terms and Conditions |
+| `drivers/db2.jar` | IBM Db2 JDBC Driver (JCC, db2jcc4) | IBM International Program License Agreement |
+
+品牌图标：Oracle / MySQL / PostgreSQL 使用 Simple Icons（CC0）的单色图形，Db2 使用 IBM Carbon Design System 的 `ibm--db2` 图标（Apache-2.0），仅在界面上标识连接类型。
 
 本项目的 MIT 许可证只覆盖仓库自身代码，不改变上述组件各自的许可条款。仓库随附这些驱动是为了开箱即用；如需再分发或用于商业产品，请自行确认对应驱动的授权是否允许（Oracle、MySQL 驱动的再分发限制尤其需要注意）。
 
