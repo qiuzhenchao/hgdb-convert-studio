@@ -67,3 +67,18 @@ jobs:
 
       - name: Publish
         run: npm publish --provenance --access public
+
+      - name: Verify the published version is on npm
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          for attempt in 1 2 3 4 5 6; do
+            if npm view "dsh-hgdb-convert-studio@${version}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "published dsh-hgdb-convert-studio@${version}"
+              exit 0
+            fi
+            echo "not visible yet (attempt ${attempt}/6), retrying…"
+            sleep 5
+          done
+          echo "::error::npm publish did not land for dsh-hgdb-convert-studio@${version}. Check that the NPM_TOKEN secret is a publish-capable token for this package (and not expired)."
+          exit 1

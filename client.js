@@ -9714,7 +9714,7 @@ ${disable}`,
       return list.filter(file => keep.has(file.id))
     }
 
-    const PLUGIN_VERSION = '1.1.0' // fallback only; the host serves the real version
+    const PLUGIN_VERSION = '1.1.1' // fallback only; the host serves the real version
     /** 反馈通道：设置页「关于」展示，纯静态文本，不联网。 */
     const FEEDBACK_EMAIL = '517344244@163.com'
     const FEEDBACK_ISSUES = 'https://github.com/qiuzhenchao/hgdb-convert-studio/issues'
