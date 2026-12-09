@@ -145,6 +145,16 @@ dsh plugin --profile <profile> add dsh-hgdb-convert-studio@1.1.0
 - 目标选 PG 系：完整的 PG 化改写（标识符、类型、自增、索引/约束外置、注释）。
 - 未绑定连接时，含反引号 / `ENGINE=` / `AUTO_INCREMENT` 的文件也会被识别为 MySQL 源。
 
+### Db2 源
+
+- **读取**：Host 侧 JDBC（`drivers/db2.jar`），从 `SYSCAT` 目录视图重建 DDL（Db2 没有 `SHOW CREATE`），表按外键依赖排序；源 schema 取连接的「默认 schema」，为空则用用户名，`db2admin` / 未知 schema 会自动回退到 `DB2ADMIN`。
+- **表与约束**：全部常用类型（含 `DECFLOAT`、`GRAPHIC`、`CLOB/DBCLOB`、`BLOB`、`FOR BIT DATA`、`XML`）、`GENERATED ALWAYS/BY DEFAULT AS IDENTITY`、生成列、`IN <tablespace>`/`ORGANIZE BY`/`COMPRESS`/`DATA CAPTURE` 清理、PK/UK/FK（CASCADE/SET NULL/RESTRICT）/CHECK、注释、复合/DESC/反向扫描索引（索引名去 schema 前缀）。
+- **视图与 MQT**：`CURRENT DATE/TIME/TIMESTAMP`、`FETCH FIRST n ROWS ONLY`、`SYSIBM.SYSDUMMY1`、`DAYS`、`POSSTR`、`CHAR(date, ISO)`、`CURRENT DATE + n DAYS`、`FROM TABLE(fn())` 等方言改写；MQT → `CREATE MATERIALIZED VIEW`。
+- **触发器**：行级触发器 → PL/pgSQL 触发函数 + `CREATE TRIGGER`，保留 `WHEN`、`DECLARE` 变量与 `NEW./OLD.` 赋值；触发器名不带 schema。
+- **SQL PL**：`IF/ELSEIF/WHILE/FOR`、`ITERATE/LEAVE`、`SIGNAL`、`IDENTITY_VAL_LOCAL`、游标 `OPEN/FETCH/CLOSE`、`MERGE`（→ `INSERT … ON CONFLICT`）、`RETURNS TABLE` 表函数；`SYNONYM` / `ALIAS` → 同名视图（简单单表视图自动可写）。
+- **限制**：同义词无原生等价物（用视图替代）、语句级触发器、外部例程、`DECLARE … HANDLER` / `RESIGNAL` / `GOTO` 需 AI 或人工处理；部分版本不支持视图内递归 CTE。
+- **实测**：52 个对象夹具、20 条对照查询与 7 个过程在 Db2 与 HGDB-PG 两侧结果一致，详见 `docs/DB2-VERIFICATION.md`。
+
 ## 执行细节
 
 **两阶段**：删除阶段按依赖倒序执行，创建阶段按正序执行，因此不需要 `CASCADE` 也不会误删刚建好的对象。
